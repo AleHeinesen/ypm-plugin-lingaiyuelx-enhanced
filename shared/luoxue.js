@@ -1354,15 +1354,18 @@ function pickQuality(supported, requested) {
   const values = (Array.isArray(supported) ? supported.map(String) : [])
     .filter((q) => !PROCESSED_QUALITIES.has(q.toLowerCase()));
   if (!values.length || values.includes(requested)) return requested;
-  const wantedCore = normalizeCoreQuality(requested);
-  if (wantedCore) {
-    const sameTier = values
-      .filter((value) => normalizeCoreQuality(value) === wantedCore)
-      .sort((a, b) => QUALITY_ORDER.indexOf(a) - QUALITY_ORDER.indexOf(b));
-    if (sameTier.length) return sameTier[0];
-  }
   if (requested === 'flac24bit' && values.includes('hires')) return 'hires';
   if (requested === 'hires' && values.includes('flac24bit')) return 'flac24bit';
+  const wantedCore = normalizeCoreQuality(requested);
+  if (wantedCore) {
+    const preferHigher = requested === 'hires' || requested === 'flac24bit';
+    const sameTier = values
+      .filter((value) => normalizeCoreQuality(value) === wantedCore)
+      .sort((a, b) => preferHigher
+        ? QUALITY_ORDER.indexOf(b) - QUALITY_ORDER.indexOf(a)
+        : QUALITY_ORDER.indexOf(a) - QUALITY_ORDER.indexOf(b));
+    if (sameTier.length) return sameTier[0];
+  }
   const requestAt = QUALITY_ORDER.indexOf(requested);
   if (requestAt >= 0) {
     const lower = values
@@ -1970,7 +1973,7 @@ function routeTableScriptNames(health) {
  * 路由候选：优先按控制台实测路由表排序，表内只包含可用源；
  * 旧版无 routeTable 的健康表回退到用户顺序 + 能力过滤。
  */
-function collectSequentialCandidates(scripts, health, source, requestedQuality) {
+function collectSequentialCandidates(scripts, health, source, requestedQuality, pickTarget = requestedQuality) {
   const primary = [];
   const aggregate = [];
   const skipped = [];
@@ -2007,7 +2010,7 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
       };
       const entry = {
         script,
-        type: pickQuality(script.qualities?.[source], requestedQuality),
+        type: pickQuality(script.qualities?.[source], pickTarget),
         cap,
       };
       if (script.multiBackend) aggregate.push(entry);
@@ -2039,7 +2042,7 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
     }
     const entry = {
       script,
-      type: pickQuality(script.qualities?.[source], requestedQuality),
+      type: pickQuality(script.qualities?.[source], pickTarget),
       cap,
     };
     if (script.multiBackend) aggregate.push(entry);
@@ -2450,7 +2453,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return null;
   }
 
-  const plan = collectSequentialCandidates(scripts, health, source, routeTier);
+  const plan = collectSequentialCandidates(scripts, health, source, routeTier, requested);
   skipped = plan.skipped.length;
   for (const item of plan.skipped) {
     console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' ' + qualityLabel(requested) + '): ' + item.reason);
@@ -2467,7 +2470,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   }
   if (!plan.runnable.length) {
     // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
-    const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier);
+    const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier, requested);
     if (fallbackPlan.runnable.length) {
       console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
         ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));

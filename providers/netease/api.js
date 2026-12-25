@@ -1178,13 +1178,23 @@ export async function qualities({ id: value, allowFallback = false } = {}) {
   for (const item of priv?.chargeInfoList || []) {
     if (item && item.rate != null) chargeByRate.set(Number(item.rate), item);
   }
+  const hasDetail = Boolean(data && NE_QUALITY_SPECS.some((s) => Number(data?.[s.key]?.size) > 0 || Number(data?.[s.key]?.br) > 0));
+  const maxRank = priv && priv.maxBrLevel ? neLevelRank(priv.maxBrLevel) : null;
   const out = [];
   for (const spec of NE_QUALITY_SPECS) {
     const file = data?.[spec.key];
     const size = Number(file?.size) || 0;
     const br = Number(file?.br) || 0;
     const sr = Number(file?.sr) || 0;
-    if (data && size <= 0 && br <= 0) continue;
+    const absent = hasDetail ? (size <= 0 && br <= 0) : (maxRank !== null && spec.rank > maxRank);
+    if (absent) {
+      out.push({
+        id: spec.id,
+        available: false,
+        reason: t("此歌曲暂无"),
+      });
+      continue;
+    }
     let available = true;
     let reason = "";
     if (!allowFallback) {
@@ -1211,7 +1221,7 @@ export async function qualities({ id: value, allowFallback = false } = {}) {
     if (sr > 0) opt.sampleRate = sr;
     out.push(opt);
   }
-  return out.length ? out : NE_QUALITY_SPECS.map((s) => ({ id: s.id, bitRate: s.rate, format: s.format, available: true }));
+  return out;
 }
 
 export async function stream({ id: value, quality = "", deadline, credential }) {

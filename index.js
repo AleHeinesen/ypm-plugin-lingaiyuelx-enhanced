@@ -1710,7 +1710,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
     };
     // 回落跟随设置：自动档进入策略判断，固定档位只走对应档位的路由表且不降级。
     const mode = readQuality(provider, quality);
-    const band = qualityModeBand(mode);
+    const band = mode === 'hires' ? 'hires' : qualityModeBand(mode);
     const hit = await luoxue.resolveUrlWithId({
       musicInfo, source: code, quality: band, mode,
       notice,
@@ -1724,19 +1724,25 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
     const effective = knownBands.includes(hit.type) ? hit.type : band;
     const ext = (String(hit.url).split('?')[0].match(/\.(flac|mp3|m4a|ogg|aac)$/i) || [])[1] || '';
     const lossless = ext.toLowerCase() === 'flac' || losslessBands.includes(effective);
+    const isHiRes = effective === 'hires' || effective === 'flac24bit' ||
+      Number(hit.bitsPerSample) >= 24 || Number(hit.sampleRate) > 48000;
     const type = ext ? ext.toLowerCase() : (lossless ? 'flac' : 'mp3');
     const actualCore = normalizeCoreQuality(effective);
     const sameBand = actualCore === normalizeCoreQuality(band);
     const downgradeNote = !sameBand && hit.type ? '，请求 ' + qualityLabel(band) + '，实际 ' + qualityLabel(hit.type) : '';
     console.warn('[fallback] ' + detail.title + ' 用官方 ID 从「' + hit.from + '」取到地址（' +
       qualityLabel(effective) + downgradeNote + '）');
-    return {
+    const probedBitRate = Number(hit.avgKbps) > 0 ? Math.round(Number(hit.avgKbps) * 1000) : 0;
+    const result = {
       url: hit.url,
       type,
-      quality: lossless ? 'lossless' : (actualCore === '128k' ? 'standard' : 'high'),
-      bitRate: lossless ? 1411200
-        : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000),
+      quality: isHiRes ? 'hires' : (lossless ? 'lossless' : (actualCore === '128k' ? 'standard' : 'high')),
+      bitRate: probedBitRate || (isHiRes ? 2304000 : lossless ? 1411200
+        : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000)),
     };
+    if (Number(hit.sampleRate) > 0) result.sampleRate = Number(hit.sampleRate);
+    if (Number(hit.bitsPerSample) > 0) result.bitDepth = Number(hit.bitsPerSample);
+    return result;
   }
 }
 

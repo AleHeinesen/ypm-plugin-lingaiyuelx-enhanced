@@ -162,3 +162,58 @@ test('multisource exports all synced ops, gates playback reporting, and supports
     { code: 'unavailable' },
   );
 });
+
+test('qualities() always lists all 4 standard tiers for QQ and NetEase, marking missing ones unavailable', async () => {
+  fetchHandler = async (u, options) => {
+    if (u.includes('musics.fcg')) {
+      return {
+        code: 0,
+        req_0: {
+          code: 0,
+          data: {
+            track_info: {
+              mid: '003jtqQ109Mqno',
+              interval: 295,
+              pay: { pay_play: 0 },
+              file: {
+                size_128mp3: 4720000,
+                size_320mp3: 11800000,
+                size_flac: 34900000,
+                size_hires: 0,
+              },
+            },
+          },
+        },
+      };
+    }
+    if (u.includes('/song/music/detail/get')) {
+      return {
+        code: 200,
+        data: {
+          l: { br: 128000, size: 4720000 },
+          h: { br: 320000, size: 11800000 },
+          sq: { br: 950000, size: 34900000 },
+          hr: null,
+        },
+      };
+    }
+    if (u.includes('/v3/song/detail')) {
+      return { code: 200, privileges: [{ st: 0, fee: 0, plLevel: 'hires', maxBrLevel: 'lossless' }] };
+    }
+    return { code: 200 };
+  };
+
+  const qqList = await mod.qualities({ id: 'qq:003jtqQ109Mqno' });
+  assert.deepEqual(qqList.map((x) => x.id), ['standard', 'high', 'lossless', 'hires']);
+  assert.equal(qqList[0].available, true);
+  assert.equal(qqList[2].size, 34900000);
+  assert.equal(qqList[3].available, false);
+  assert.ok(qqList[3].reason);
+
+  const neList = await mod.qualities({ id: 'netease:186016' });
+  assert.deepEqual(neList.map((x) => x.id), ['standard', 'high', 'lossless', 'hires']);
+  assert.equal(neList[0].available, true);
+  assert.equal(neList[2].available, true);
+  assert.equal(neList[3].available, false);
+  assert.ok(neList[3].reason);
+});
