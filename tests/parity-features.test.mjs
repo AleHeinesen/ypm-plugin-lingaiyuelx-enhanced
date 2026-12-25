@@ -217,3 +217,30 @@ test('qualities() always lists all 4 standard tiers for QQ and NetEase, marking 
   assert.equal(neList[3].available, false);
   assert.ok(neList[3].reason);
 });
+
+test('chorus() returns highlight timestamps for both QQ (try_begin/try_end) and NetEase (/api/song/chorus)', async () => {
+  fetchHandler = async (u) => {
+    if (u.includes('musics.fcg')) {
+      return {
+        code: 0,
+        req_0: {
+          code: 0,
+          data: {
+            track_info: {
+              mid: '0039MnYb0qxYhV',
+              interval: 269,
+              file: { media_mid: '0039MnYb0qxYhV', try_begin: 84346, try_end: 142843 },
+            },
+          },
+        },
+      };
+    }
+    if (u.includes('/song/chorus')) {
+      return { code: 200, chorus: [{ id: 186016, startTime: 84498, endTime: 142301 }] };
+    }
+    return { code: 200 };
+  };
+
+  assert.deepEqual(await mod.chorus({ id: 'qq:0039MnYb0qxYhV' }), [{ startTime: 84346, endTime: 142843 }]);
+  assert.deepEqual(await mod.chorus({ id: 'netease:186016' }), [{ startTime: 84498, endTime: 142301 }]);
+});

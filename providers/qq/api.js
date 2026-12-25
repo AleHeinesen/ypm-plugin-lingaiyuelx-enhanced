@@ -1546,6 +1546,18 @@ export async function trackStats({ id: value } = {}) {
   return { likes: 0, comments: Math.max(0, count) };
 }
 
+export async function chorus({ id: value } = {}) {
+  const song = await songDetail(value).catch(() => null);
+  const file = song?.file;
+  if (!file) return [];
+  const startTime = Number(file.try_begin || 0);
+  const endTime = Number(file.try_end || 0);
+  if (startTime > 0 && endTime > startTime) {
+    return [{ startTime, endTime }];
+  }
+  return [];
+}
+
 export async function postComment({ id: value, text, replyTo } = {}) {
   requireAccount();
   const songId = await commentSongId(value);
