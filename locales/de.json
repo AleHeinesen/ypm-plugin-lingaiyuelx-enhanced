@@ -319,5 +319,13 @@
   "控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}": "Die Konsole läuft nicht. Stelle sicher, dass Node.js 18+ installiert ist, aktiviere „Lokale Programme ausführen“ im Plugin-Menü und lade das Plugin neu; oder öffne {url} manuell.",
   "加入下载队列失败": "Hinzufügen zur Download-Warteschlange fehlgeschlagen",
   "请先登录网易云音乐后再下载": "Bitte melde dich vor dem Herunterladen bei NetEase Cloud Music an",
-  "请先登录 QQ 音乐后再下载": "Bitte melde dich vor dem Herunterladen bei QQ Music an"
+  "请先登录 QQ 音乐后再下载": "Bitte melde dich vor dem Herunterladen bei QQ Music an",
+  "上报播放记录": "Wiedergabeverlauf melden",
+  "开启后将收听记录上报到网易云或 QQ 音乐（会影响平台最近播放与推荐系统）；关闭后完全不上报": "Meldet Wiedergaben an NetEase oder QQ Music (beeinflusst Verlauf & Empfehlungen). Ausgeschaltet wird nichts gemeldet.",
+  "目标平台曲库未找到该歌曲，无法添加到歌单": "Titel im Zielkatalog nicht gefunden; kann nicht zur Playlist hinzugefügt werden",
+  "标准 128k": "Standard 128k",
+  "极高 320k": "Hoch 320k",
+  "无损 FLAC": "Verlustfrei FLAC",
+  "Hi-Res 无损": "Hi-Res Verlustfrei",
+  "24-bit 高解析度无损": "24-Bit Hi-Res Verlustfrei"
 }

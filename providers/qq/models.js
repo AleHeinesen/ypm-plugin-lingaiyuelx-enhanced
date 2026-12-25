@@ -71,7 +71,7 @@ function coverImages(kind, mid) {
   return {
     small,
     medium: coverImageUrl(kind, mid, 500),
-    large: coverImageUrl(kind, mid, 800),
+    large: coverImageUrl(kind, mid, 1500),
   };
 }
 
@@ -325,10 +325,13 @@ const commentText = (value) => decodeEntities(
 ).trim();
 
 export function comment(x = {}) {
-  const parent = x.ParentComment && typeof x.ParentComment === "object" &&
-    (x.ParentComment.CmId || x.ParentComment.Content) ? x.ParentComment : null;
+  const subs = list(x.SubComments);
+  const parent = x.ParentComment && typeof x.ParentComment === "object" && (x.ParentComment.CmId || x.ParentComment.Content)
+    ? x.ParentComment
+    : null;
   const replied = parent || list(x.RepliedComments)[0] || null;
   const rawTime = Number(x.PubTime ?? x.time ?? x.commenttime ?? 0);
+  const replyCount = Math.max(0, Number(x.ReplyCnt ?? x.replyCnt ?? x.subCommentCount ?? 0) || 0);
   const result = {
     id: String(x.CmId || x.commentid || x.commentId || x.id || ""),
     text: commentText(x.Content ?? x.content ?? x.rootcommentcontent),
@@ -340,6 +343,8 @@ export function comment(x = {}) {
     time: Number.isFinite(rawTime) && rawTime > 0 ? (rawTime < 1e11 ? rawTime * 1000 : rawTime) : 0,
     likes: Number(x.PraiseNum ?? x.praisenum ?? x.likeCount ?? 0) || 0,
     liked: x.IsPraised === 1 || x.IsPraised === true || x.ispraise === 1 || x.liked === true,
+    replyCount,
+    location: clean(x.Location || x.location || ""),
   };
   if (replied) {
     result.replyTo = {
@@ -347,6 +352,10 @@ export function comment(x = {}) {
       user: { name: clean(replied.Nick || replied.nick || replied.nickname || replied.replynick || replied.user?.name) || t("QQ音乐用户") },
       text: commentText(replied.Content ?? replied.content ?? replied.subcommentcontent),
     };
+  }
+  if (subs.length) {
+    result.replies = subs.map(comment).filter((item) => item.id || item.text);
+    if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;
 }

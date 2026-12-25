@@ -291,6 +291,23 @@ export async function artist({ id }) {
   };
 }
 
+export async function artistSongs({ id, sort = 'hot', offset = 0, limit = 50 } = {}) {
+  id = await resolveArtistId(id);
+  const pageSize = Math.min(100, Math.max(1, Number(limit) || 50));
+  const begin = offsetOf(offset);
+  const order = sort === 'time' || sort === 'new' ? 0 : 1;
+  const data = await cgi('musichall.song_list_server', 'GetSingerSongList', {
+    singerMid: id,
+    order,
+    number: pageSize,
+    begin,
+  });
+  const tracks = mapTracks(data.songList || data.songlist);
+  const total = Number(data.totalNum || data.total || 0) || tracks.length;
+  const more = tracks.length > 0 && (total > 0 ? begin + tracks.length < total : tracks.length >= pageSize);
+  return { tracks, total, more };
+}
+
 /** 歌单内容缓存：同一个歌单 5 分钟内重复打开不再请求服务端 */
 const PLAYLIST_TTL = 5 * 60 * 1000;
 const playlistCache = new Map();
@@ -1360,6 +1377,21 @@ async function commentSongId(value) {
   return songId;
 }
 
+const qqAlbumNumericIdCache = new Map();
+
+async function commentAlbumId(value) {
+  const raw = resourceId(value);
+  if (/^\d+$/.test(raw)) return numeric(raw);
+  if (qqAlbumNumericIdCache.has(raw)) return qqAlbumNumericIdCache.get(raw);
+  const detail = await cgi('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMId: raw });
+  const meta = detail?.basicInfo || detail?.album || detail;
+  const albumId = Number(meta?.albumID ?? meta?.albumId ?? meta?.id ?? meta?.album_id);
+  if (!Number.isSafeInteger(albumId) || albumId <= 0) fail('unavailable', 'QQ 音乐未返回专辑的数字编号');
+  if (qqAlbumNumericIdCache.size > 200) qqAlbumNumericIdCache.clear();
+  qqAlbumNumericIdCache.set(raw, albumId);
+  return albumId;
+}
+
 function encodeQQCommentCursor(pageNo, seqNo) {
   return `${pageNo}:${seqNo || ''}`;
 }
@@ -1384,11 +1416,17 @@ function clearQQCommentCaches(bizType, bizId) {
 // QQ 评论只认游标（上一页最后一条 SeqNo），单传 PageNum 会返回第一页。
 // 这里用 page 缓存把宿主传入的 offset 兼容为逐页游标；cursor 为 "下一页页码:SeqNo"。
 async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, cursor = '' } = {}) {
-  const mode = sort === 'new' ? 'new' : 'hot';
+  const mode = sort === 'recommend' ? 'recommend' : sort === 'new' ? 'new' : 'hot';
   const decoded = decodeQQCommentCursor(cursor, offset);
   const page = Math.max(0, decoded.page);
   const credential = currentCredential();
   const fetchPage = async (pageNo, seqNo) => {
+    if (mode === 'recommend') {
+      return cgi('music.globalComment.CommentRead', 'GetRecCommentList', {
+        BizType: bizType, BizId: String(bizId), LastCommentSeqNo: seqNo,
+        PageSize: COMMENT_PAGE, PageNum: pageNo, WithAirborne: 0, PicEnable: 1,
+      }, { session: credential });
+    }
     if (mode === 'hot') {
       return cgi('music.globalComment.CommentRead', 'GetHotCommentList', {
         BizType: bizType, BizId: String(bizId), LastCommentSeqNo: seqNo,
@@ -1429,7 +1467,7 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
   }
   if (page > 0 && !seqNo) {
     // 越界/失效 offset 无法取到上一页 SeqNo 时直接返回空页，禁止用空游标重取第一页冒充第 N 页。
-    return { comments: [], total: walkedTotal, more: false, cursor: '', sorts: ['hot', 'new'] };
+    return { comments: [], total: walkedTotal, more: false, cursor: '', sorts: ['recommend', 'hot', 'new'] };
   }
   const data = await fetchPage(page, seqNo || '');
   const rows = model.list(data?.CommentList?.Comments);
@@ -1446,13 +1484,66 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
     total,
     more,
     cursor: more && nextSeq ? encodeQQCommentCursor(page + 1, nextSeq) : '',
-    sorts: ['hot', 'new'],
+    sorts: ['recommend', 'hot', 'new'],
+  };
+}
+
+async function fetchQQCommentReplies(bizType, bizId, { commentId, offset = 0, cursor = '' } = {}) {
+  const rootId = String(commentId || '').trim();
+  if (!rootId) return { comments: [], total: 0, more: false };
+  const decoded = decodeQQCommentCursor(cursor, offset);
+  const page = Math.max(0, decoded.page);
+  const data = await cgi('music.globalComment.CommentRead', 'GetReplyCommentList', {
+    BizType: bizType,
+    BizId: String(bizId),
+    RootCmId: rootId,
+    PageSize: COMMENT_PAGE,
+    PageNum: page,
+    LastCommentSeqNo: decoded.seqNo || '',
+  }, { session: currentCredential() });
+  const rows = model.list(data?.CommentList?.Comments);
+  const last = rows[rows.length - 1];
+  const nextSeq = last ? String(last.SeqNo || last.CmId || '') : '';
+  const total = Number(data?.TotalCmNum ?? data?.CommentList?.Total ?? 0) || rows.length;
+  const hasMoreField = data?.CommentList?.HasMore;
+  const more = rows.length > 0 && (hasMoreField !== undefined && hasMoreField !== null
+    ? Number(hasMoreField) === 1
+    : (total > 0 ? (page + 1) * COMMENT_PAGE < total : rows.length >= COMMENT_PAGE));
+  return {
+    comments: rows.map(model.comment).filter((item) => item.id),
+    total,
+    more,
+    cursor: more && nextSeq ? encodeQQCommentCursor(page + 1, nextSeq) : '',
   };
 }
 
 export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
   const songId = await commentSongId(value);
   return fetchQQComments(1, songId, { sort, offset, cursor });
+}
+
+export async function commentReplies({ id: value, commentId, offset = 0, cursor = '' } = {}) {
+  const songId = await commentSongId(value);
+  return fetchQQCommentReplies(1, songId, { commentId, offset, cursor });
+}
+
+export async function albumComments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
+  const albumId = await commentAlbumId(value);
+  return fetchQQComments(2, albumId, { sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = '' } = {}) {
+  const albumId = await commentAlbumId(value);
+  return fetchQQCommentReplies(2, albumId, { commentId, offset, cursor });
+}
+
+export async function trackStats({ id: value } = {}) {
+  const songId = await commentSongId(value);
+  const data = await cgi('music.globalComment.CommentRead', 'GetCommentCount', {
+    request_list: [{ biz_type: 1, biz_id: String(songId) }],
+  }).catch(() => null);
+  const count = Number(data?.response_list?.[0]?.count || 0);
+  return { likes: 0, comments: Math.max(0, count) };
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {
@@ -2043,6 +2134,65 @@ const QQ_MODE_FORMATS = {
   high: ['high'],
   standard: ['standard'],
 };
+
+export async function qualities({ id, allowFallback = false } = {}) {
+  const fallbackList = [
+    { id: 'standard', bitRate: 128000, format: 'mp3', available: true },
+    { id: 'high', bitRate: 320000, format: 'mp3', available: true },
+    { id: 'lossless', bitRate: 1411200, format: 'flac', available: true },
+    { id: 'hires', bitRate: 2304000, format: 'flac', available: true },
+  ];
+  let song;
+  try {
+    song = await songDetail(id);
+  } catch (_) {
+    return fallbackList;
+  }
+  const file = song?.file || {};
+  const durSec = Number(song?.interval || 0);
+  const calcBr = (bytes, def) => {
+    if (bytes > 0 && durSec > 0) return Math.round((bytes * 8) / durSec);
+    return def;
+  };
+  const payPlay = Number(song?.pay?.pay_play ?? 0);
+  const hasVipSession = signedIn();
+  const tierAvail = (tierId) => {
+    if (allowFallback) return { available: true, reason: '' };
+    if (payPlay > 0 && !hasVipSession) return { available: false, reason: 'VIP' };
+    if ((tierId === 'lossless' || tierId === 'hires') && !hasVipSession) return { available: false, reason: 'VIP' };
+    return { available: true, reason: '' };
+  };
+  const specs = [
+    { id: 'standard', size: Number(file.size_128mp3) || 0, defBr: 128000, format: 'mp3' },
+    { id: 'high', size: Number(file.size_320mp3) || 0, defBr: 320000, format: 'mp3' },
+    { id: 'lossless', size: Number(file.size_flac) || 0, defBr: 900000, format: 'flac' },
+    {
+      id: 'hires',
+      size: Number(file.size_hires) || 0,
+      defBr: 1800000,
+      format: 'flac',
+      sampleRate: Number(file.hires_sample) || 0,
+      bitDepth: Number(file.hires_bitdepth) || 0,
+    },
+  ];
+  const out = [];
+  for (const s of specs) {
+    if (s.size <= 0) continue;
+    const st = tierAvail(s.id);
+    const opt = {
+      id: s.id,
+      size: s.size,
+      bitRate: calcBr(s.size, s.defBr),
+      format: s.format,
+      available: st.available,
+      reason: st.reason,
+    };
+    if (s.sampleRate > 0) opt.sampleRate = s.sampleRate;
+    if (s.bitDepth > 0) opt.bitDepth = s.bitDepth;
+    out.push(opt);
+  }
+  return out.length ? out : fallbackList;
+}
 
 export async function stream({ id, quality, deadline, credential: suppliedCredential, requireAuth = false }) {
   // 尊重显式传入的音质（下载等功能指定档位），非法/缺省时回退当前设置。

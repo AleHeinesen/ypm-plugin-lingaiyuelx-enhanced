@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test, { after } from 'node:test';
+
+const rootDir = fileURLToPath(new URL('../', import.meta.url));
+const manifest = JSON.parse(readFileSync(path.join(rootDir, 'plugin.json'), 'utf8'));
+
+const store = new Map();
+const files = new Map();
+let reportSetting = 'false';
+let remoteFetchCalls = [];
+let fetchHandler = async () => ({ code: 200 });
+
+globalThis.host = {
+  __console: true,
+  dir: '/tmp/fake-plugin',
+  platform: process.platform,
+  language: () => 'zh-CN',
+  t: (s) => String(s),
+  setting: (k) => (k === 'reportPlayback' ? reportSetting : ''),
+  storage: {
+    get: (k) => (store.has(k) ? store.get(k) : null),
+    set: (k, v) => store.set(k, v),
+    remove: (k) => store.delete(k),
+  },
+  files: { readText: (n) => files.get(n) ?? '', write: (n, t) => files.set(n, t) },
+  cache: { invalidate: () => {} },
+  crypto: {
+    md5: (s) => crypto.createHash('md5').update(String(s), 'utf8').digest('hex'),
+    aesEcbEncrypt: (_key, text) => Buffer.from(text, 'utf8').toString('base64url'),
+  },
+  ui: { toast: () => {} },
+  openURL: () => {},
+  spawn: () => ({ pid: 1, kill() {} }),
+};
+
+globalThis.fetch = async (url, options = {}) => {
+  const u = String(url);
+  if (u.startsWith('http://127.0.0.1:47800/')) {
+    return { ok: false, status: 503, headers: { getSetCookie: () => [] }, json: async () => ({}), text: async () => '' };
+  }
+  remoteFetchCalls.push({ url: u, body: options.body || '' });
+  const body = await fetchHandler(u, options);
+  return { ok: true, status: 200, headers: { getSetCookie: () => [] }, json: async () => body, text: async () => JSON.stringify(body) };
+};
+
+const mod = await import('../index.js');
+const { credSet } = await import('../shared/credential-store.js');
+const qqModels = await import('../providers/qq/models.js');
+const neModels = await import('../providers/netease/models.js');
+
+after(() => {
+  setTimeout(() => process.exit(0), 10).unref();
+});
+
+test('plugin.json declares acceptExternalTracks, 4 original qualities, and reportPlayback toggle', () => {
+  assert.equal(manifest.acceptExternalTracks, true);
+  assert.deepEqual(
+    manifest.qualities.map((q) => q.id),
+    ['standard', 'high', 'lossless', 'hires'],
+  );
+  const rp = manifest.settings.find((s) => s.key === 'reportPlayback');
+  assert.ok(rp);
+  assert.equal(rp.type, 'boolean');
+  assert.equal(rp.default, true);
+});
+
+test('QQ & NetEase models expose album/artist descriptions and floor reply metadata', () => {
+  const qa = qqModels.artist({
+    basic_info: { singer_mid: '0025NhlN2yWrP4', name: '周杰伦' },
+    wiki: '<info><desc><![CDATA[华语流行男歌手]]></desc></info>',
+  });
+  assert.equal(qa.description, '华语流行男歌手');
+  assert.equal(qa.images.large, 'https://y.gtimg.cn/music/photo_new/T001R1500x1500M0000025NhlN2yWrP4.jpg');
+
+  const qal = qqModels.album({ albumMid: '000MkMni19ClKG', albumName: '叶惠美', desc: '经典专辑简介' });
+  assert.equal(qal.description, '经典专辑简介');
+  assert.equal(qal.images.large, 'https://y.gtimg.cn/music/photo_new/T002R1500x1500M000000MkMni19ClKG.jpg');
+
+  const qcmt = qqModels.comment({
+    CmId: 'c1',
+    Content: '主评论',
+    Nick: '用户A',
+    PubTime: 1700000000,
+    PraiseNum: 12,
+    ReplyCnt: 5,
+    Location: '广东',
+    SubComments: [{ CmId: 'sub1', Content: '楼中楼回复', Nick: '用户B', PubTime: 1700000100 }],
+  });
+  assert.equal(qcmt.replyCount, 5);
+  assert.equal(qcmt.location, '广东');
+  assert.equal(qcmt.replies.length, 1);
+  assert.equal(qcmt.replies[0].text, '楼中楼回复');
+
+  const na = neModels.artist({ id: 6452, name: '周杰伦', briefDesc: '网易云简介' });
+  assert.equal(na.description, '网易云简介');
+  const nal = neModels.album({ id: 18905, name: '叶惠美', description: '网易云专辑简介' });
+  assert.equal(nal.description, '网易云专辑简介');
+  const ncmt = neModels.comment({
+    commentId: 100,
+    content: '网易云主评',
+    user: { userId: 1, nickname: 'A' },
+    ipLocation: { location: '上海' },
+    showFloorComment: { replyCount: 3, comments: [{ commentId: 101, content: '回复1', user: { userId: 2, nickname: 'B' } }] },
+  });
+  assert.equal(ncmt.replyCount, 3);
+  assert.equal(ncmt.location, '上海');
+  assert.equal(ncmt.replies.length, 1);
+});
+
+test('multisource exports all synced ops, gates playback reporting, and supports Strategy 1 externalTracks', async () => {
+  for (const fn of ['qualities', 'artistSongs', 'commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'addToPlaylist']) {
+    assert.equal(typeof mod[fn], 'function', `missing export ${fn}`);
+  }
+  credSet('p:netease:cookies', { MUSIC_U: 'tok' });
+  credSet('p:netease:account', { id: '42', name: 'Me' });
+  remoteFetchCalls = [];
+  reportSetting = 'false';
+  await mod.nowPlaying({ track: { id: 'netease:186016', duration: 269000 } });
+  await mod.scrobble({ track: { id: 'netease:186016', duration: 269000 }, played: 180000 });
+  await mod.playEnded({ track: { id: 'netease:186016', duration: 269000 }, played: 269000 });
+  assert.equal(remoteFetchCalls.length, 0, 'no remote reporting request may fire when reportPlayback=false');
+
+  // Strategy 1 externalTracks on a NetEase playlist: matches real catalog ID (even grey/unavailable) and adds it; fails cleanly when absent.
+  fetchHandler = async (u, options) => {
+    const params = new URLSearchParams(options.body || '').get('params') || '';
+    const decoded = Buffer.from(params, 'base64url').toString('utf8');
+    const payload = JSON.parse(decoded.split('-36cd479b6b5-')[1] || '{}');
+    if (u.includes('/cloudsearch/pc')) {
+      if (String(payload.s || '').includes('晴天')) {
+        return {
+          code: 200,
+          result: {
+            songCount: 1,
+            songs: [{ id: 186016, name: '晴天', ar: [{ id: 6452, name: '周杰伦' }], al: { id: 18905, name: '叶惠美' }, dt: 269000, privilege: { st: -200 } }],
+          },
+        };
+      }
+      return { code: 200, result: { songCount: 0, songs: [] } };
+    }
+    if (u.includes('/playlist/manipulate/tracks')) return { code: 200 };
+    return { code: 200 };
+  };
+
+  remoteFetchCalls = [];
+  await mod.addToPlaylist({
+    id: 'netease:7',
+    trackIds: [],
+    externalTracks: [{ source: 'kugou-lite', id: 'kg1', name: '晴天', artists: ['周杰伦'], album: '叶惠美', duration: 269000 }],
+  });
+  assert.ok(remoteFetchCalls.some((c) => c.url.includes('/playlist/manipulate/tracks')));
+
+  await assert.rejects(
+    mod.addToPlaylist({
+      id: 'netease:7',
+      trackIds: [],
+      externalTracks: [{ source: 'kugou-lite', id: 'kg2', name: '独占不存在歌曲XYZ', artists: ['无人'], duration: 200000 }],
+    }),
+    { code: 'unavailable' },
+  );
+});

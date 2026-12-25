@@ -319,5 +319,13 @@
   "控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}": "The console is not running. Make sure Node.js 18+ is installed, enable \"Allow running local programs\" in the plugin menu, then reload the plugin; or open {url} manually.",
   "加入下载队列失败": "Failed to add to download queue",
   "请先登录网易云音乐后再下载": "Please sign in to NetEase Cloud Music before downloading",
-  "请先登录 QQ 音乐后再下载": "Please sign in to QQ Music before downloading"
+  "请先登录 QQ 音乐后再下载": "Please sign in to QQ Music before downloading",
+  "上报播放记录": "Report playback history",
+  "开启后将收听记录上报到网易云或 QQ 音乐（会影响平台最近播放与推荐系统）；关闭后完全不上报": "When enabled, reports plays to NetEase or QQ Music (affects recently played and recommendations). When off, nothing is reported.",
+  "目标平台曲库未找到该歌曲，无法添加到歌单": "Track not found in target platform catalog; cannot add to playlist",
+  "标准 128k": "Standard 128k",
+  "极高 320k": "High 320k",
+  "无损 FLAC": "Lossless FLAC",
+  "Hi-Res 无损": "Hi-Res Lossless",
+  "24-bit 高解析度无损": "24-bit Hi-Res Lossless"
 }
