@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: dev
+          ref: main
 
       - uses: actions/setup-node@v4
         with:
@@ -35,8 +35,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_URL: https://github.com/Linmord/ypm-plugin-lingaiyuelx.git
-          UPSTREAM_BRANCH: dev
-          LOCAL_BRANCH: dev
+          UPSTREAM_BRANCH: master
+          LOCAL_BRANCH: main
           FORCE_RELEASE: ${{ inputs.force_release == true }}
         run: |
           set -euo pipefail
