@@ -1071,6 +1071,13 @@ export async function trackStats({ id: value } = {}) {
   return api.trackStats({ id });
 }
 
+export async function chorus({ id: value } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.chorus !== 'function') return [];
+  return api.chorus({ id });
+}
+
 export async function postComment({ id: value, text, replyTo } = {}) {
   enterCallBudget();
   const { api, id } = target(value);

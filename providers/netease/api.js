@@ -1502,6 +1502,23 @@ export async function trackStats({ id: value } = {}) {
   };
 }
 
+export async function chorus({ id: value } = {}) {
+  if (isPodcastTrack(value)) return [];
+  const songId = Number(id(value));
+  if (!Number.isFinite(songId) || songId <= 0) return [];
+  const res = await api("/api/song/chorus", { ids: JSON.stringify([songId]) }, { timeoutMs: 6000 }).catch(() => null);
+  const list = Array.isArray(res?.chorus) ? res.chorus : (Array.isArray(res?.data) ? res.data : []);
+  const out = [];
+  for (const item of list) {
+    const startTime = Number(item?.startTime || 0);
+    const endTime = Number(item?.endTime || 0);
+    if (startTime > 0 || endTime > 0) {
+      out.push({ startTime, endTime: endTime > startTime ? endTime : 0 });
+    }
+  }
+  return out;
+}
+
 export async function postComment({ id: value, text, replyTo } = {}) {
   if (isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
