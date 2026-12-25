@@ -1936,19 +1936,16 @@ async function verifyQQAudio(url, deadline) {
 }
 
 const QQ_FORMATS = [
-  { code: 'AI00', ext: '.flac', quality: 'lossless', level: 'master', bitRate: 9216000 },
-  { code: 'RS01', ext: '.flac', quality: 'lossless', level: 'hires', bitRate: 4608000 },
-  { code: 'Q000', ext: '.flac', quality: 'lossless', level: 'atmos2', bitRate: 920000 },
+  { code: 'RS01', ext: '.flac', quality: 'hires', level: 'hires', bitRate: 4608000 },
   { code: 'F000', ext: '.flac', quality: 'lossless', level: 'lossless', bitRate: 1411200 },
   { code: 'M800', ext: '.mp3', quality: 'high', level: 'high', bitRate: 320000 },
   { code: 'M500', ext: '.mp3', quality: 'standard', level: 'standard', bitRate: 128000 },
 ];
 
 const QQ_MODE_FORMATS = {
-  auto_best: ['master', 'hires', 'atmos2', 'lossless', 'high', 'standard'],
-  master: ['master'],
-  hires: ['master', 'hires'],
-  lossless: ['master', 'hires', 'lossless'],
+  auto_best: ['hires', 'lossless', 'high', 'standard'],
+  hires: ['hires'],
+  lossless: ['hires', 'lossless'],
   high: ['high'],
   standard: ['standard'],
 };

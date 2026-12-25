@@ -1134,13 +1134,13 @@ export async function stream({ id: value, quality = "high", deadline, credential
     if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) return null;
     if (!/^https?:\/\//i.test(s.url) || detectTrialUrl(s.url)) return null;
     const returnedLevel = String(s.level || level).toLowerCase();
-    const returnedTier = ['hires', 'lossless', 'jyeffect', 'sky', 'jymaster', 'master'].includes(returnedLevel) || Number(s.br) >= 700000
+    const returnedTier = ['hires', 'lossless'].includes(returnedLevel) || Number(s.br) >= 700000
       ? 'flac'
       : (['exhigh', 'high'].includes(returnedLevel) || Number(s.br) >= 200000 ? '320k' : '128k');
     return { s, returnedTier, returnedLevel };
   };
   const formatResult = ({ s, returnedTier, returnedLevel }) => {
-    const resultQuality = returnedTier === 'flac' ? 'lossless' : returnedTier === '320k' ? 'high' : 'standard';
+    const resultQuality = returnedLevel === 'hires' ? 'hires' : returnedTier === 'flac' ? 'lossless' : returnedTier === '320k' ? 'high' : 'standard';
     const result = {
       url: s.url.replace(/^http:\/\//i, "https://"),
       type: s.type || (returnedTier === 'flac' ? 'flac' : 'mp3'),
@@ -1160,17 +1160,14 @@ export async function stream({ id: value, quality = "high", deadline, credential
   };
   const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
   const levels = mode === 'auto_best'
-    ? ['jymaster', 'jyeffect', 'hires', 'lossless', 'exhigh', 'standard']
-    : mode === 'master'
-      ? ['jymaster']
-      : mode === 'hires'
-        ? ['jymaster', 'jyeffect', 'hires']
-        : mode === 'lossless'
-          ? ['jymaster', 'jyeffect', 'hires', 'lossless']
-          : [mode === 'high' ? 'exhigh' : 'standard'];
+    ? ['hires', 'lossless', 'exhigh', 'standard']
+    : mode === 'hires'
+      ? ['hires']
+      : mode === 'lossless'
+        ? ['hires', 'lossless']
+        : [mode === 'high' ? 'exhigh' : 'standard'];
   const meetsRequested = (got) => {
-    if (mode === 'master') return ['jymaster', 'master'].includes(got.returnedLevel);
-    if (mode === 'hires') return ['jymaster', 'master', 'hires', 'jyeffect', 'sky'].includes(got.returnedLevel);
+    if (mode === 'hires') return got.returnedLevel === 'hires';
     return qualityRank(got.returnedTier) >= qualityRank(fixedTier);
   };
   let firstError = null;
