@@ -2175,9 +2175,18 @@ export async function qualities({ id, allowFallback = false } = {}) {
       bitDepth: Number(file.hires_bitdepth) || 0,
     },
   ];
+  const hasAnySize = specs.some((s) => s.size > 0);
+  if (!hasAnySize) return fallbackList;
   const out = [];
   for (const s of specs) {
-    if (s.size <= 0) continue;
+    if (s.size <= 0) {
+      out.push({
+        id: s.id,
+        available: false,
+        reason: t('此歌曲暂无'),
+      });
+      continue;
+    }
     const st = tierAvail(s.id);
     const opt = {
       id: s.id,
@@ -2191,7 +2200,7 @@ export async function qualities({ id, allowFallback = false } = {}) {
     if (s.bitDepth > 0) opt.bitDepth = s.bitDepth;
     out.push(opt);
   }
-  return out.length ? out : fallbackList;
+  return out;
 }
 
 export async function stream({ id, quality, deadline, credential: suppliedCredential, requireAuth = false }) {

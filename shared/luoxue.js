@@ -4837,7 +4837,7 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality, 
   const pending = [];
   const eligible = new Map();
   const makeEntry = (script, cap) => {
-    const types = pickQualityCandidates(script.qualities?.[source], requestedQuality, options);
+    const types = pickQualityCandidates(script.qualities?.[source], options.pickTarget || requestedQuality, options);
     if (!types.length) return null;
     return { script, type: types[0], types, cap };
   };
@@ -5929,7 +5929,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return null;
   }
 
-  const plan = collectSequentialCandidates(scripts, health, source, requested, { strictLossless: true });
+  const plan = collectSequentialCandidates(scripts, health, source, routeTier, { strictLossless: true, pickTarget: requested });
   skipped = plan.skipped.length;
   for (const item of plan.skipped) {
     console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' ' + qualityLabel(requested) + '): ' + item.reason);
@@ -5964,7 +5964,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (!lastErrorText) lastErrorText = '固定档位待检查源兜底仍未达标';
   } else if (!plan.runnable.length) {
     // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
-    const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested, { strictLossless: true });
+    const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier, { strictLossless: true, pickTarget: requested });
     if (fallbackPlan.runnable.length) {
       console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
         ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));
