@@ -429,14 +429,13 @@ export async function album({ id: value }) {
 
 export async function artist({ id: value }) {
   const artistId = id(value);
-  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
+  const albumsAt = (offset, limit = 100) => api(`/api/artist/albums/${artistId}`, { limit, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
     console.warn('[netease] 读取歌手专辑失败：' + cleanErrorText(e));
     return {};
   });
-  const [j, first, second, similarArtists] = await Promise.all([
+  const [j, first, similarArtists] = await Promise.all([
     api(`/api/v1/artist/${artistId}`),
-    albumsAt(0),
-    albumsAt(50),
+    albumsAt(0, 100),
     api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch((e) => {
       console.warn('[netease] 读取相似歌手失败：' + cleanErrorText(e));
       return {};
@@ -444,10 +443,21 @@ export async function artist({ id: value }) {
   ]);
   const albums = [];
   const seen = new Set();
-  for (const x of [...(first.hotAlbums || []), ...(second.hotAlbums || [])]) {
-    if (!x || !x.id || seen.has(String(x.id))) continue;
-    seen.add(String(x.id));
-    albums.push(model.album(x));
+  const pushAlbums = (items) => {
+    for (const x of items || []) {
+      if (!x || !x.id || seen.has(String(x.id))) continue;
+      seen.add(String(x.id));
+      albums.push(model.album(x));
+    }
+  };
+  pushAlbums(first.hotAlbums);
+  let more = Boolean(first.more) && albums.length > 0;
+  for (let offset = 100; more && offset < 500; offset += 100) {
+    const next = await albumsAt(offset, 100);
+    const items = next.hotAlbums || [];
+    if (!items.length) break;
+    pushAlbums(items);
+    more = Boolean(next.more);
   }
   return {
     artist: withImages(model.artist(j.artist)),
@@ -455,6 +465,22 @@ export async function artist({ id: value }) {
     albums,
     related: (similarArtists.artists || []).map(model.artist),
   };
+}
+
+export async function artistSongs({ id: value, sort = "hot", offset = 0, limit = 50 }) {
+  const artistId = id(value);
+  const order = sort === "time" || sort === "new" ? "time" : "hot";
+  const pageSize = Math.min(100, Math.max(1, Number(limit) || 50));
+  const j = await api("/api/v1/artist/songs", {
+    id: artistId,
+    order,
+    offset: offsetOf(offset),
+    limit: pageSize,
+    private_cloud: "true",
+    work_type: 1,
+  });
+  const tracks = (j.songs || []).map((x) => model.track(x));
+  return { tracks, total: Number(j.total) || tracks.length, more: Boolean(j.more) && tracks.length > 0 };
 }
 
 export async function followedArtists({ offset = 0, limit = 50 } = {}) {
@@ -1116,9 +1142,84 @@ export async function browse({ page = "" }) {
   };
 }
 
-export async function stream({ id: value, quality = "high", deadline, credential }) {
+const NE_QUALITY_SPECS = [
+  { id: "standard", key: "l", rank: 1, rate: 128000, format: "mp3" },
+  { id: "high", key: "h", rank: 2, rate: 320000, format: "mp3" },
+  { id: "lossless", key: "sq", rank: 3, rate: 999000, format: "flac" },
+  { id: "hires", key: "hr", rank: 4, rate: 1999000, format: "flac" },
+];
+
+function neLevelRank(level) {
+  const v = String(level || "").toLowerCase();
+  if (!v || v === "none") return 0;
+  if (v === "standard") return 1;
+  if (v === "higher" || v === "exhigh") return 2;
+  if (v === "lossless") return 3;
+  // hires 及更高权益均满足原版 Hi-Res 播放资格。
+  return 4;
+}
+
+export async function qualities({ id: value, allowFallback = false } = {}) {
+  if (isPodcastTrack(value)) return [{ id: "standard", format: "mp3", available: true }];
+  const songId = id(value);
+  const [detail, info] = await Promise.all([
+    api("/api/song/music/detail/get", { songId }, { timeoutMs: 6000 }).catch(() => null),
+    api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: 6000 }).catch(() => null),
+  ]);
+  const data = detail?.data || null;
+  const priv = info?.privileges?.[0] || info?.songs?.[0]?.privilege || null;
+  if (!data && !priv) {
+    return NE_QUALITY_SPECS.map((s) => ({ id: s.id, bitRate: s.rate, format: s.format, available: true }));
+  }
+  const st = Number(priv?.st ?? 0);
+  const fee = Number(priv?.fee ?? 0);
+  const plRank = neLevelRank(priv?.plLevel);
+  const chargeByRate = new Map();
+  for (const item of priv?.chargeInfoList || []) {
+    if (item && item.rate != null) chargeByRate.set(Number(item.rate), item);
+  }
+  const out = [];
+  for (const spec of NE_QUALITY_SPECS) {
+    const file = data?.[spec.key];
+    const size = Number(file?.size) || 0;
+    const br = Number(file?.br) || 0;
+    const sr = Number(file?.sr) || 0;
+    if (data && size <= 0 && br <= 0) continue;
+    let available = true;
+    let reason = "";
+    if (!allowFallback) {
+      if (st < 0) {
+        available = false;
+        reason = t("无版权");
+      } else if (fee === 4 && plRank < spec.rank) {
+        available = false;
+        reason = t("付费");
+      } else if (priv && priv.plLevel && plRank < spec.rank) {
+        available = false;
+        const charge = chargeByRate.get(spec.rate);
+        reason = charge?.chargeMessage && /svip/i.test(charge.chargeMessage) ? "SVIP" : "VIP";
+      }
+    }
+    const opt = {
+      id: spec.id,
+      bitRate: br || spec.rate,
+      size,
+      format: spec.format,
+      available,
+      reason,
+    };
+    if (sr > 0) opt.sampleRate = sr;
+    out.push(opt);
+  }
+  return out.length ? out : NE_QUALITY_SPECS.map((s) => ({ id: s.id, bitRate: s.rate, format: s.format, available: true }));
+}
+
+export async function stream({ id: value, quality = "", deadline, credential }) {
   if (isPodcastTrack(value)) return podcasts.stream({ id: value, deadline });
-  const mode = qualityOf('netease');
+  const explicitMode = ["hires", "lossless", "high", "standard"].includes(String(quality || "").toLowerCase())
+    ? String(quality).toLowerCase()
+    : "";
+  const mode = explicitMode || qualityOf('netease');
   const songId = id(value);
   const cookies = credential?.cookies?.MUSIC_U ? credential.cookies : null;
   const loggedIn = Boolean(cookies) || hasSession();
@@ -1308,21 +1409,86 @@ export async function lyrics({ id: value }) {
   return result;
 }
 
-/**
- * 歌曲评论：热门评论取接口返回的 hotComments（精选，不分页），最新评论按 offset 翻页。
- * 支持发布、回复与点赞。
- */
-export async function comments({ id: value, sort = "new", offset = 0 }) {
-  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
-  const songId = id(value);
-  const start = offsetOf(offset);
-  const hot = sort === "hot";
-  const j = await api(`/api/v1/resource/comments/R_SO_4_${songId}`, { rid: songId, limit: COMMENT_PAGE, offset: start });
-  const list = hot ? j.hotComments : j.comments;
+function encodeCommentCursor(pageNo, serverCursor) {
+  return `${pageNo}:${serverCursor || ""}`;
+}
+
+function decodeCommentCursor(cursor, offset) {
+  const raw = String(cursor || "");
+  const sep = raw.indexOf(":");
+  if (sep > 0 && /^\d+$/.test(raw.slice(0, sep))) {
+    return { pageNo: Math.max(1, Number(raw.slice(0, sep))), serverCursor: raw.slice(sep + 1) };
+  }
+  return { pageNo: Math.floor(offsetOf(offset) / COMMENT_PAGE) + 1, serverCursor: raw };
+}
+
+async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "" } = {}) {
+  const sortType = sort === "recommend" ? 99 : sort === "new" ? 3 : 2;
+  const { pageNo, serverCursor } = decodeCommentCursor(cursor, offset);
+  const params = { threadId, pageNo, pageSize: COMMENT_PAGE, sortType, showInner: true };
+  if (sortType === 3 && pageNo > 1 && serverCursor) params.cursor = serverCursor;
+  const j = await api("/api/v2/resource/comments", params);
+  const data = j.data || {};
+  const list = Array.isArray(data.comments) ? data.comments : [];
+  const total = Number(data.totalCount) || 0;
+  const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
+  const more = Boolean(data.hasMore) && list.length > 0;
   return {
-    comments: (Array.isArray(list) ? list : []).map(model.comment),
-    total: Number(j.total) || 0,
-    more: hot ? false : Boolean(j.more),
+    comments: list.map(model.comment),
+    total,
+    more,
+    cursor: more ? encodeCommentCursor(pageNo + 1, nextServer) : "",
+    sorts: ["recommend", "hot", "new"],
+  };
+}
+
+async function resourceCommentReplies(threadId, { commentId, cursor = "" } = {}) {
+  const parentId = id(commentId);
+  const timeVal = /^\d+$/.test(String(cursor || "")) ? Number(cursor) : -1;
+  const j = await api("/api/v1/comment/floor", {
+    parentCommentId: parentId,
+    threadId,
+    time: timeVal,
+    limit: COMMENT_PAGE,
+  });
+  const data = j.data || {};
+  const list = Array.isArray(data.comments) ? data.comments : [];
+  return {
+    comments: list.map(model.comment),
+    total: Number(data.totalCount) || list.length,
+    more: Boolean(data.hasMore) && list.length > 0,
+    cursor: data.time !== undefined && data.time !== null ? String(data.time) : "",
+  };
+}
+
+export async function comments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
+  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
+  return resourceComments(`R_SO_4_${id(value)}`, { sort, offset, cursor });
+}
+
+export async function commentReplies({ id: value, commentId, cursor = "" } = {}) {
+  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
+  return resourceCommentReplies(`R_SO_4_${id(value)}`, { commentId, cursor });
+}
+
+export async function albumComments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
+  return resourceComments(`R_AL_3_${id(value)}`, { sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id: value, commentId, cursor = "" } = {}) {
+  return resourceCommentReplies(`R_AL_3_${id(value)}`, { commentId, cursor });
+}
+
+export async function trackStats({ id: value } = {}) {
+  if (isPodcastTrack(value)) return { likes: 0, comments: 0 };
+  const songId = id(value);
+  const [red, cmt] = await Promise.all([
+    api("/api/song/red/count", { songId }).catch(() => null),
+    api("/api/v2/resource/comments", { threadId: `R_SO_4_${songId}`, pageNo: 1, pageSize: 1, sortType: 2 }).catch(() => null),
+  ]);
+  return {
+    likes: Math.max(0, Number(red?.data?.count) || 0),
+    comments: Math.max(0, Number(cmt?.data?.totalCount) || 0),
   };
 }
 

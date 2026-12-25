@@ -106,7 +106,11 @@ function otherProvider(provider) {
   return PROVIDERS.find((name) => name !== provider) || '';
 }
 
-function readQuality(provider, fallback = '') {
+function readQuality(provider, explicit = '') {
+  const requested = ['hires', 'lossless', 'high', 'standard'].includes(String(explicit || '').toLowerCase())
+    ? String(explicit).toLowerCase()
+    : '';
+  if (requested) return requested;
   try {
     if (typeof host.setting === 'function') {
       const global = normalizeQualityMode(host.setting('quality'));
@@ -115,7 +119,18 @@ function readQuality(provider, fallback = '') {
       if (own) return own;
     }
   } catch (_) { /* 设置读不到就用自动最高可用 */ }
-  return normalizeQualityMode(fallback) || 'auto_best';
+  return normalizeQualityMode(explicit) || 'auto_best';
+}
+
+function reportPlaybackOn() {
+  try {
+    if (typeof host.setting !== 'function') return true;
+    const raw = host.setting('reportPlayback');
+    if (raw === undefined || raw === null || raw === '') return true;
+    return raw === true || raw === 'true' || raw === 1 || raw === '1';
+  } catch (_) {
+    return true;
+  }
 }
 
 /**
@@ -680,6 +695,18 @@ export async function artist({ id }) {
   };
 }
 
+export async function artistSongs({ id, sort = 'hot', offset = 0, limit = 50 } = {}) {
+  enterCallBudget();
+  const { provider, api, id: raw } = target(id);
+  if (typeof api.artistSongs !== 'function') throw unsupportedOperation();
+  const page = await api.artistSongs({ id: raw, sort, offset, limit });
+  return {
+    tracks: (page?.tracks || []).map((x) => tagTrack(provider, x)),
+    total: Number(page?.total || 0),
+    more: Boolean(page?.more),
+  };
+}
+
 export async function followedArtists({ offset = 0, limit = 50 } = {}) {
   enterCallBudget();
   const name = activeAccountProvider() || PRIMARY;
@@ -809,11 +836,97 @@ function rawPlaylistTrackIds(provider, trackIds) {
   });
 }
 
-export async function addToPlaylist({ id: value, trackIds = [] } = {}) {
+function normExternalText(s) {
+  return String(s || '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\s\-_.,'"`~!?@#$%^&*()（）\[\]【】《》<>:：;；/\\|、，。！？·+]/g, '');
+}
+
+function stripExternalQualifiers(s) {
+  return String(s || '')
+    .replace(/\s*[\(\[（【][^)\]）】]*(?:feat\.?|ft\.?|remaster|version|ver\.?|live|伴奏|纯音乐|inst\.?)[^)\]）】]*[\)\]）】]/gi, '')
+    .trim();
+}
+
+async function matchExternalTrackInProvider(provider, api, ext) {
+  if (!ext || typeof ext !== 'object') return '';
+  if (ext.source === 'multisource') {
+    const parsed = decode(ext.id);
+    if (parsed.provider === provider && parsed.id) return parsed.id;
+  }
+  if (ext.source === provider && ext.id) return String(ext.id);
+  const title = String(ext.name || '').trim();
+  if (!title || typeof api.search !== 'function') return '';
+  const artists = (Array.isArray(ext.artists) ? ext.artists : []).map((a) => String(a || '').trim()).filter(Boolean);
+  const durMs = Number(ext.duration) || 0;
+  const queries = [];
+  if (artists[0]) queries.push(`${title} ${artists[0]}`);
+  queries.push(title);
+  const targetTitle = normExternalText(title);
+  const targetCore = normExternalText(stripExternalQualifiers(title));
+  const targetArtists = artists.map(normExternalText).filter(Boolean);
+  const targetAlbum = normExternalText(ext.album);
+  const seen = new Set();
+  let bestId = '';
+  let bestScore = -1;
+
+  for (const q of queries) {
+    if (!q || seen.has(q)) continue;
+    seen.add(q);
+    let res;
+    try { res = await api.search({ query: q, kind: 'tracks', offset: 0 }); } catch (_) { continue; }
+    for (const cand of res?.tracks || []) {
+      if (!cand?.id) continue;
+      const candTitle = normExternalText(cand.name);
+      const candCore = normExternalText(stripExternalQualifiers(cand.name));
+      if (!candTitle) continue;
+      const titleExact = candTitle === targetTitle || (targetCore && candCore === targetCore);
+      const titleContains = candTitle.includes(targetTitle) || targetTitle.includes(candTitle);
+      if (!titleExact && !titleContains) continue;
+      const candArtists = (cand.artists || []).map((a) => normExternalText(a.name)).filter(Boolean);
+      const artistHit = targetArtists.some((ta) => candArtists.some((ca) => ca === ta || ca.includes(ta) || ta.includes(ca)));
+      const candAlbum = normExternalText(cand.album?.name);
+      const albumHit = Boolean(targetAlbum && candAlbum && (candAlbum === targetAlbum || candAlbum.includes(targetAlbum) || targetAlbum.includes(candAlbum)));
+      const candDur = Number(cand.duration) || 0;
+      const diffMs = durMs > 0 && candDur > 0 ? Math.abs(candDur - durMs) : -1;
+      const maxDiff = Math.max(4000, durMs * 0.03);
+      if (!artistHit && !albumHit) {
+        if (!titleExact || diffMs < 0 || diffMs > 4000) continue;
+      } else if (diffMs > maxDiff && !(titleExact && artistHit && diffMs <= 8000)) {
+        continue;
+      }
+      let score = titleExact ? 100 : 40;
+      if (artistHit) score += 80;
+      if (albumHit) score += 30;
+      if (diffMs >= 0) score += Math.max(0, 20 - Math.round(diffMs / 250));
+      if (!cand.unavailable) score += 5;
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = String(cand.id);
+      }
+    }
+    if (bestScore >= 180) break;
+  }
+  return bestId;
+}
+
+export async function addToPlaylist({ id: value, trackIds = [], externalTracks = [] } = {}) {
   enterCallBudget();
   const { provider, api, id } = target(value);
   if (typeof api.addToPlaylist !== "function") throw unsupportedOperation();
-  return api.addToPlaylist({ id, trackIds: rawPlaylistTrackIds(provider, trackIds) });
+  const resolved = rawPlaylistTrackIds(provider, trackIds);
+  const exts = Array.isArray(externalTracks) ? externalTracks : [];
+  for (const ext of exts) {
+    const matched = await matchExternalTrackInProvider(provider, api, ext);
+    if (matched) resolved.push(matched);
+  }
+  const unique = [...new Set(resolved)];
+  if (!unique.length) {
+    if (exts.length) throw Object.assign(new Error(t('目标平台曲库未找到该歌曲，无法添加到歌单')), { code: 'unavailable' });
+    return;
+  }
+  return api.addToPlaylist({ id, trackIds: unique });
 }
 
 export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
@@ -908,15 +1021,54 @@ export async function lyrics({ id }) {
   return api.lyrics({ id: raw });
 }
 
-/**
- * 歌曲评论。宿主的评论页调 comments({id, sort, offset})：
- * sort 为 hot（热门，接口自带的精选，不分页）或 new（最新，按 offset 翻页）。
- */
-export async function comments({ id: value, sort = 'new', offset = 0 } = {}) {
+export async function qualities({ id: value } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  const allowFallback = enabled() && luoxue.listScripts().length > 0;
+  if (typeof api.qualities !== 'function') {
+    return [
+      { id: 'standard', bitRate: 128000, format: 'mp3', available: true },
+      { id: 'high', bitRate: 320000, format: 'mp3', available: true },
+      { id: 'lossless', bitRate: 1411200, format: 'flac', available: true },
+      { id: 'hires', bitRate: 2304000, format: 'flac', available: true },
+    ];
+  }
+  return api.qualities({ id, allowFallback });
+}
+
+export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
   enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.comments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
-  return api.comments({ id, sort, offset });
+  return api.comments({ id, sort, offset, cursor });
+}
+
+export async function commentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.commentReplies !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
+  return api.commentReplies({ id, commentId, offset, cursor, context });
+}
+
+export async function albumComments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.albumComments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
+  return api.albumComments({ id, sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.albumCommentReplies !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
+  return api.albumCommentReplies({ id, commentId, offset, cursor, context });
+}
+
+export async function trackStats({ id: value } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.trackStats !== 'function') return { likes: 0, comments: 0 };
+  return api.trackStats({ id });
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {
@@ -1428,7 +1580,7 @@ function recentStreamResult(key) {
   return cloneStreamResult(entry.result);
 }
 
-export async function stream({ id: value, quality = 'high', reuse = false, silent = false } = {}) {
+export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
     const cached = recentStreamResult(key);
@@ -1457,7 +1609,7 @@ export async function stream({ id: value, quality = 'high', reuse = false, silen
  * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
  */
-async function streamOnce({ id: value, quality = 'high', silent = false }) {
+async function streamOnce({ id: value, quality = '', silent = false }) {
   const { provider, api, id } = target(value);
   const noticeId = silent ? '' : value;
   // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
@@ -1607,6 +1759,7 @@ function eventTarget(track) {
 
 export async function nowPlaying({ track } = {}) {
   if (track && track.id != null) handleTrackStart(track.id);
+  if (!reportPlaybackOn()) return;
   enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.nowPlaying !== "function") return;
@@ -1614,6 +1767,7 @@ export async function nowPlaying({ track } = {}) {
 }
 
 export async function scrobble({ track, startedAt, played } = {}) {
+  if (!reportPlaybackOn()) return;
   enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.scrobble !== "function") return;
@@ -1621,6 +1775,7 @@ export async function scrobble({ track, startedAt, played } = {}) {
 }
 
 export async function playEnded({ track, startedAt, played } = {}) {
+  if (!reportPlaybackOn()) return;
   enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.playEnded !== "function") return;

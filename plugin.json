@@ -9,6 +9,13 @@
   "main": "index.js",
   "icon": "icon.png",
   "playback": "stream",
+  "acceptExternalTracks": true,
+  "qualities": [
+    { "id": "standard", "label": "标准 128k", "shortLabel": "标准", "description": "128 kbps MP3" },
+    { "id": "high", "label": "极高 320k", "shortLabel": "320k", "description": "320 kbps MP3", "default": true },
+    { "id": "lossless", "label": "无损 FLAC", "shortLabel": "无损", "description": "16-bit FLAC" },
+    { "id": "hires", "label": "Hi-Res 无损", "shortLabel": "Hi-Res", "description": "24-bit 高解析度无损" }
+  ],
   "permissions": {
     "network": [
       "clientlog.music.163.com",
@@ -239,6 +246,13 @@
       "type": "boolean",
       "default": false,
       "help": "只显示原文歌词；当前歌曲需切换到其他歌曲再切回生效"
+    },
+    {
+      "key": "reportPlayback",
+      "label": "上报播放记录",
+      "type": "boolean",
+      "default": true,
+      "help": "开启后将收听记录上报到网易云或 QQ 音乐（会影响平台最近播放与推荐系统）；关闭后完全不上报"
     }
   ]
 }

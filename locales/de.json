@@ -245,5 +245,13 @@
   "这个歌单不支持这个操作": "Diese Playlist unterstützt diesen Vorgang nicht",
   "QQ 音乐没有返回有效的歌单目录编号": "QQ Music hat keine gültige Playlist-Verzeichnisnummer zurückgegeben",
   "QQ 音乐返回的歌单与目标不一致": "Die von QQ Music zurückgegebene Playlist stimmt nicht mit dem Ziel überein",
-  "QQ 音乐账号已切换，请重新操作": "Das QQ-Music-Konto wurde gewechselt, bitte erneut versuchen"
+  "QQ 音乐账号已切换，请重新操作": "Das QQ-Music-Konto wurde gewechselt, bitte erneut versuchen",
+  "上报播放记录": "Wiedergabeverlauf melden",
+  "开启后将收听记录上报到网易云或 QQ 音乐（会影响平台最近播放与推荐系统）；关闭后完全不上报": "Meldet Wiedergaben an NetEase oder QQ Music (beeinflusst Verlauf & Empfehlungen). Ausgeschaltet wird nichts gemeldet.",
+  "目标平台曲库未找到该歌曲，无法添加到歌单": "Titel im Zielkatalog nicht gefunden; kann nicht zur Playlist hinzugefügt werden",
+  "标准 128k": "Standard 128k",
+  "极高 320k": "Hoch 320k",
+  "无损 FLAC": "Verlustfrei FLAC",
+  "Hi-Res 无损": "Hi-Res Verlustfrei",
+  "24-bit 高解析度无损": "24-Bit Hi-Res Verlustfrei"
 }
