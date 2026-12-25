@@ -980,8 +980,7 @@ function lxQualityLabel(value) {
 function lxQualityMode(value) {
   const key = String(value || '').trim().toLowerCase();
   if (['auto_best', 'auto', 'best', 'auto_available', 'available', 'fallback', 'auto_fallback'].includes(key)) return 'auto_best';
-  if (['master', 'jymaster', 'srmaster', 'super_master'].includes(key)) return 'master';
-  if (['hires', 'hi-res', 'hi_res'].includes(key)) return 'hires';
+  if (['hires', 'hi-res', 'hi_res', 'master', 'jymaster', 'srmaster', 'super_master', 'jyeffect', 'sky', 'atmos', 'atmos2', 'atmos_plus'].includes(key)) return 'hires';
   if (['lossless', 'flac', 'flac24bit'].includes(key)) return 'lossless';
   if (['high', '320k', 'exhigh'].includes(key)) return 'high';
   if (['standard', '128k'].includes(key)) return 'standard';
@@ -991,7 +990,6 @@ function lxQualityMode(value) {
 function lxQualityModeLabel(value) {
   return ({
     auto_best: '自动（最高可用）',
-    master: '母带 / Master',
     hires: '至少 Hi-Res',
     lossless: '至少无损',
     high: '高音质 320k',
@@ -2024,9 +2022,9 @@ function settingsBlock(settings) {
         '<option value="' + value + '"' + (searchMode === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
   const quality = lxQualityMode(settings.quality || settings['qq:quality'] || settings['netease:quality'] || 'auto_best');
   html += settingRow('音质',
-    '两个音源共用；自动档优先最高可用（母带→Hi-Res→无损→320k→128k），洛雪按三档全通组→两档全通组→128k 回落；母带/Master 仅接受超清母带/臻品母带；至少 Hi-Res 为 24bit/48kHz 起、优先母带；至少无损为最低 FLAC、优先更高无损档；固定档位不足时不降级。在插件设置里改立即生效，在这里改需要重载插件',
+    '两个音源共用，仅保留原版音质（不含母带、臻音、环绕声等平台加工档位）；自动档优先最高可用（Hi-Res→无损→320k→128k），洛雪按三档全通组→两档全通组→128k 回落；至少 Hi-Res 为 24bit/48kHz 起；至少无损为最低 FLAC、优先 Hi-Res；固定档位不足时不降级。在插件设置里改立即生效，在这里改需要重载插件',
     '<select data-set="quality">' +
-      [['auto_best', '自动（最高可用）'], ['master', '母带 / Master'], ['hires', '至少 Hi-Res'], ['lossless', '至少无损'], ['high', '高音质 320k'], ['standard', '标准 128k']].map(([value, label]) =>
+      [['auto_best', '自动（最高可用）'], ['hires', '至少 Hi-Res'], ['lossless', '至少无损'], ['high', '高音质 320k'], ['standard', '标准 128k']].map(([value, label]) =>
         '<option value="' + value + '"' + (quality === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
   const officialRaw = settings.officialBridge;
   const officialMode = ['auto', 'fallback', 'prefer'].includes(officialRaw)

@@ -25,7 +25,7 @@ import {
 } from './notice.js';
 import {
   detectTrialUrl, parseAudioDuration, evaluatePlaybackClip,
-  evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER, formatAudioSpec,
+  evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER, PROCESSED_QUALITIES, formatAudioSpec,
   normalizeCoreQuality, normalizeQualityMode, qualityModeFloor, CORE_QUALITIES,
 } from './audio-probe.js';
 
@@ -4147,7 +4147,8 @@ async function readyScripts(deadline) {
  * 无损档默认只返回无损类别名，不混入 320k/128k；调用方需要旧式跨档兜底时显式关闭 strictLossless。
  */
 function pickQualityCandidates(supported, requested, options = {}) {
-  const values = Array.isArray(supported) ? supported.map(String) : [];
+  const values = (Array.isArray(supported) ? supported.map(String) : [])
+    .filter((q) => !PROCESSED_QUALITIES.has(q.toLowerCase()));
   if (!values.length) return [requested];
   const out = [];
   const add = (value) => {
