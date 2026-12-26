@@ -244,3 +244,38 @@ test('chorus() returns highlight timestamps for both QQ (try_begin/try_end) and 
   assert.deepEqual(await mod.chorus({ id: 'qq:0039MnYb0qxYhV' }), [{ startTime: 84346, endTime: 142843 }]);
   assert.deepEqual(await mod.chorus({ id: 'netease:186016' }), [{ startTime: 84498, endTime: 142301 }]);
 });
+
+test('QQ & NetEase comment models extract attached images and stickers without badge icons', () => {
+  const qc = qqModels.comment({
+    CmId: 'c_img_1',
+    Content: '',
+    Nick: '晴天听众',
+    Pic: 'https://music-file.y.qq.com/comment/u/abc/1.jpeg',
+    EmoPic: 'https://y.qq.com/music/common/upload/t_comment_emo/10211149.gif',
+    VipIcon: 'http://y.qq.com/vip.png',
+    IdentityPic: 'https://y.qq.com/badge.png',
+    PdStaticPic: 'http://y.gtimg.cn/pendant.gif',
+    SubComments: [{ CmId: 'sub_1', Content: '', Pic: 'https://music-file.y.qq.com/comment/u/abc/2.png' }],
+  });
+  const decodeImg = (u) => u.startsWith('http://127.0.0.1:47800/api/qq/image?url=')
+    ? decodeURIComponent(u.slice('http://127.0.0.1:47800/api/qq/image?url='.length))
+    : u;
+  assert.deepEqual(qc.images.map(decodeImg), [
+    'https://music-file.y.qq.com/comment/u/abc/1.jpeg',
+    'https://y.qq.com/music/common/upload/t_comment_emo/10211149.gif',
+  ]);
+  assert.equal(qc.replies.length, 1);
+  assert.deepEqual(qc.replies[0].images.map(decodeImg), ['https://music-file.y.qq.com/comment/u/abc/2.png']);
+
+  const nc = neModels.comment({
+    commentId: 9001,
+    content: '',
+    contentPicUrl: 'http://p1.music.126.net/pic.jpg',
+    expressionUrl: 'https://p2.music.126.net/emo.png',
+    user: { userId: 7, nickname: '网易云用户' },
+  });
+  assert.deepEqual(nc.images, [
+    'https://p1.music.126.net/pic.jpg',
+    'https://p2.music.126.net/emo.png',
+  ]);
+});

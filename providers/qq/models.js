@@ -324,14 +324,47 @@ const commentText = (value) => decodeEntities(
   String(value ?? "").replace(/<br\s*\/?>/gi, "\n").replace(/\[em\]e\d+\[\/em\]/g, "")
 ).trim();
 
+function commentImages(x = {}) {
+  const seen = new Set();
+  const out = [];
+  const push = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) push(item);
+      return;
+    }
+    if (typeof val === "object") {
+      push(val.OriginUrl || val.BigUrl || val.Url || val.PicUrl || val.MediumUrl || val.url || val.picUrl || val.imageUrl);
+      return;
+    }
+    const u = absolute(val);
+    if (!/^https?:\/\//i.test(u) || seen.has(u)) return;
+    seen.add(u);
+    out.push(u);
+  };
+  push(x.Pic);
+  push(x.EmoPic);
+  push(x.PicUrl);
+  push(x.picUrl);
+  push(x.pic_url);
+  push(x.ContentPic);
+  push(x.PicList);
+  push(x.picList);
+  push(x.PicInfo);
+  push(x.Images);
+  push(x.images);
+  return out;
+}
+
 export function comment(x = {}) {
   const subs = list(x.SubComments);
-  const parent = x.ParentComment && typeof x.ParentComment === "object" && (x.ParentComment.CmId || x.ParentComment.Content)
+  const parent = x.ParentComment && typeof x.ParentComment === "object" && (x.ParentComment.CmId || x.ParentComment.Content || x.ParentComment.Pic || x.ParentComment.EmoPic)
     ? x.ParentComment
     : null;
   const replied = parent || list(x.RepliedComments)[0] || null;
   const rawTime = Number(x.PubTime ?? x.time ?? x.commenttime ?? 0);
   const replyCount = Math.max(0, Number(x.ReplyCnt ?? x.replyCnt ?? x.subCommentCount ?? 0) || 0);
+  const images = commentImages(x);
   const result = {
     id: String(x.CmId || x.commentid || x.commentId || x.id || ""),
     text: commentText(x.Content ?? x.content ?? x.rootcommentcontent),
@@ -346,15 +379,18 @@ export function comment(x = {}) {
     replyCount,
     location: clean(x.Location || x.location || ""),
   };
+  if (images.length) result.images = images;
   if (replied) {
+    const repliedImages = commentImages(replied);
     result.replyTo = {
       id: String(replied.CmId || replied.commentid || replied.commentId || replied.id || ""),
       user: { name: clean(replied.Nick || replied.nick || replied.nickname || replied.replynick || replied.user?.name) || t("QQ音乐用户") },
       text: commentText(replied.Content ?? replied.content ?? replied.subcommentcontent),
     };
+    if (repliedImages.length) result.replyTo.images = repliedImages;
   }
   if (subs.length) {
-    result.replies = subs.map(comment).filter((item) => item.id || item.text);
+    result.replies = subs.map(comment).filter((item) => item.id || item.text || item.images?.length);
     if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;

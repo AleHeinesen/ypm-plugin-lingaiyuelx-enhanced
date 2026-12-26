@@ -111,6 +111,40 @@ export function cloudTrack(x = {}) {
   return { ...mapped, unavailable: !songId };
 }
 
+function commentImages(x = {}) {
+  const seen = new Set();
+  const out = [];
+  const push = (val) => {
+    if (!val) return;
+    if (Array.isArray(val)) {
+      for (const item of val) push(item);
+      return;
+    }
+    if (typeof val === "object") {
+      push(val.originUrl || val.picUrl || val.url || val.imageUrl || val.squareUrl);
+      return;
+    }
+    const raw = String(val).trim();
+    if (!raw) return;
+    if (raw.startsWith("{") || raw.startsWith("[")) {
+      try { push(JSON.parse(raw)); } catch (_) { /* ignore */ }
+      return;
+    }
+    const u = image(raw.startsWith("//") ? "https:" + raw : raw);
+    if (!/^https?:\/\//i.test(u) || seen.has(u)) return;
+    seen.add(u);
+    out.push(u);
+  };
+  push(x.contentPicUrl);
+  push(x.expressionUrl);
+  push(x.pics);
+  push(x.images);
+  push(x.picList);
+  push(x.contentPicExt);
+  push(x.contentStickerExt);
+  return out;
+}
+
 /**
  * 评论：宿主的评论页按 MyGo Music 的 Comment 结构取数据。
  * beReplied 只会带回复链里的第一条（原评论），和宿主展示的「回复了…」一致。
@@ -119,6 +153,7 @@ export function comment(x = {}) {
   const user = x.user || {};
   const replied = Array.isArray(x.beReplied) ? x.beReplied[0] : null;
   const floor = x.showFloorComment && typeof x.showFloorComment === "object" ? x.showFloorComment : null;
+  const images = commentImages(x);
   const result = {
     id: sid(x.commentId),
     text: x.content || "",
@@ -129,12 +164,15 @@ export function comment(x = {}) {
     replyCount: Math.max(0, Number(floor?.replyCount) || 0),
     location: String(x.ipLocation?.location || "").trim(),
   };
+  if (images.length) result.images = images;
   if (replied) {
+    const repliedImages = commentImages(replied);
     result.replyTo = {
       id: sid(replied.beRepliedCommentId),
       user: { name: replied.user?.nickname || "" },
       text: replied.content || "",
     };
+    if (repliedImages.length) result.replyTo.images = repliedImages;
   }
   if (Array.isArray(floor?.comments) && floor.comments.length) {
     result.replies = floor.comments.map(comment);
