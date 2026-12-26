@@ -54,6 +54,42 @@ test('fallback 关闭时多种付费字段形状均置为不可用', () => {
   }
 });
 
+test('wrapper 外层 pay 回退：fallback 关闭时仍能判定付费不可播', () => {
+  fallbackSetting = false;
+  const outerShapes = [
+    ['pay.pay_play', { pay: { pay_play: 1 } }],
+    ['pay.payplay', { pay: { payplay: '1' } }],
+    ['pay_play', { pay_play: 1 }],
+    ['payplay', { payplay: '1' }],
+  ];
+  for (const wrapperKey of ['songInfo', 'song_info', 'musicData', 'track']) {
+    for (const [label, outer] of outerShapes) {
+      const raw = { [wrapperKey]: { mid: 'song-mid', name: 'Song' }, ...outer };
+      assert.equal(track(raw).unavailable, true, `track ${wrapperKey} + ${label}`);
+      assert.equal(playlistTrack(raw).unavailable, true, `playlistTrack ${wrapperKey} + ${label}`);
+    }
+  }
+});
+
+test('wrapper 外层回退保留优先级且不误判 0/false', () => {
+  fallbackSetting = false;
+  // 内层显式 0 覆盖外层 1。
+  const innerZero = { songInfo: { mid: 'song-mid', name: 'Song', pay_play: 0 }, pay_play: 1 };
+  assert.equal(track(innerZero).unavailable, false);
+  assert.equal(playlistTrack(innerZero).unavailable, false);
+  // 外层只有 0 / false / 空值时不判付费。
+  for (const outer of [{ pay_play: 0 }, { payplay: 0 }, { pay_play: false }, { payplay: '' }]) {
+    const raw = { songInfo: { mid: 'song-mid', name: 'Song' }, ...outer };
+    assert.equal(track(raw).unavailable, false, `track ${JSON.stringify(outer)}`);
+    assert.equal(playlistTrack(raw).unavailable, false, `playlistTrack ${JSON.stringify(outer)}`);
+  }
+  // fallback 开启时外层付费曲目仍可点击。
+  fallbackSetting = true;
+  const paid = { songInfo: { mid: 'song-mid', name: 'Song' }, pay: { pay_play: 1 } };
+  assert.equal(track(paid).unavailable, false);
+  assert.equal(playlistTrack(paid).unavailable, false);
+});
+
 test('fallback 关闭时保留既有 status 不可用判定', () => {
   fallbackSetting = false;
   for (const status of [1, 2, -1, '1', '2', '-1']) {

@@ -26,6 +26,9 @@ async function consoleAlive() {
 // node 在各个平台的常见安装位置。
 // 宿主的 spawn 会先查 PATH，再查 Homebrew 等目录，但 GUI 应用继承的 PATH
 // 往往不含 nvm / volta 之类装出来的 node，所以这里再补几个候选。
+// Windows 优先 Program Files x64/x86 下的 node.exe，最后才回退 PATH 的 `node`；
+// 候选按顺序 spawn，命中即停止。若 Program Files 里是过旧（<18）或损坏的 Node，
+// 请更新/卸载该安装，或调整其权限/路径后重新加载插件，让候选能落到可用的 node。
 export function nodeCandidates() {
   const platform = (typeof host !== "undefined" && host.platform) || "";
   if (platform === "windows") {
