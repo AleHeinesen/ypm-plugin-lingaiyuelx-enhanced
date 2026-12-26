@@ -1466,6 +1466,7 @@ async function fetchQQCommentReplies(bizType, bizId, { commentId, offset = 0, cu
     PageSize: COMMENT_PAGE,
     PageNum: page,
     LastCommentSeqNo: decoded.seqNo || '',
+    PicEnable: 1,
   }, { session: currentCredential() });
   const rows = model.list(data?.CommentList?.Comments);
   const last = rows[rows.length - 1];
