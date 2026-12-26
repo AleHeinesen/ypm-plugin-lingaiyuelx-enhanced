@@ -279,3 +279,30 @@ test('QQ & NetEase comment models extract attached images and stickers without b
     'https://p2.music.126.net/emo.png',
   ]);
 });
+
+test('signIn() supports interactive platform group switching from NetEase to QQ Cookie login', async () => {
+  const prompts = [];
+  const events = [
+    { type: 'group', id: 'qq' },
+    { type: 'tab', id: 'cookie' },
+    { type: 'submit', values: { uin: '', cookie: 'uin=o012345678; qqmusic_key=Q_H_L_test_key; euin=oK6k123' } },
+  ];
+  globalThis.host.signInPrompt = (p = {}) => prompts.push(p);
+  globalThis.host.signInWait = async () => events.shift() || { type: 'cancel' };
+  fetchHandler = async (u, opt) => {
+    if (u.includes('/unikey')) return { code: 200, unikey: 'ne_qr_key' };
+    if (u.includes('musicu.fcg') || u.includes('musics.fcg')) {
+      return { code: 0, req_0: { code: 0, data: { info: { nick: 'QQCookie用户', uin: '12345678', headurl: '' } } } };
+    }
+    return { code: 200 };
+  };
+  try {
+    const acct = await mod.signIn();
+    assert.ok(acct);
+    assert.equal(acct.id, 'qq:12345678');
+    assert.ok(prompts.some((p) => p.activeGroup === 'netease' && p.tabs?.length === 5));
+    assert.ok(prompts.some((p) => p.activeGroup === 'qq' && p.tabs?.map((t) => t.id).join(',') === 'wechat,qq,web,cookie'));
+  } finally {
+    delete globalThis.host.signInWait;
+  }
+});

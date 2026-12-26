@@ -67,40 +67,6 @@
   ],
   "settings": [
     {
-      "key": "signInProvider",
-      "label": "登录平台",
-      "type": "select",
-      "default": "netease",
-      "options": [
-        {
-          "value": "netease",
-          "label": "网易云"
-        },
-        {
-          "value": "qq",
-          "label": "QQ音乐"
-        }
-      ],
-      "help": "点登录时扫哪个平台的码（仅扫码）。已登录时先点「退出登录」，再选好这里点「登录」即可从面板直接登录新账号，不必走右键菜单。登录成功后账号记入账号表并切换到该平台。"
-    },
-    {
-      "key": "qq:loginMode",
-      "label": "QQ 登录方式",
-      "type": "select",
-      "default": "wechat",
-      "options": [
-        {
-          "value": "wechat",
-          "label": "微信扫码"
-        },
-        {
-          "value": "qq",
-          "label": "QQ 号扫码"
-        }
-      ],
-      "help": "仅 QQ 音乐登录时生效：用微信还是 QQ 号扫码。播放器弹窗内也可扫 QQ 号（插件会解出二维码直链交给弹窗编码）。"
-    },
-    {
       "key": "quality",
       "label": "音质",
       "type": "select",
