@@ -436,7 +436,7 @@ test('P1-2 handler this/UMD 根绑定：rawHandler 的 this 为当前代 proxy�
   }
 });
 
-test('P2-1 proxy accessor：defineProperty 不提前调用 getter，读取按次调用且异常正常外抛', async () => {
+test('P2-1 vm 原生 accessor：defineProperty 不提前调用 getter，读取按次调用且 descriptor 保留', async () => {
   resetAll();
   const name = 'R7 proxy accessor 源';
   const script = `/* @name ${name} */
@@ -458,15 +458,10 @@ test('P2-1 proxy accessor：defineProperty 不提前调用 getter，读取按次
     var d = Object.getOwnPropertyDescriptor(globalThis, '__r7Acc');
     return Boolean(d && typeof d.get === 'function' && d.enumerable === true && d.configurable === true);
   })();
-  Object.defineProperty(globalThis, '__r7Throw', {
-    get: function () { throw new Error('boom'); },
-    configurable: true,
-    enumerable: true,
-  });
-  out.throwCaught = false;
-  out.throwMsg = '';
-  try { void globalThis.__r7Throw; }
-  catch (e) { out.throwCaught = true; out.throwMsg = e && e.message ? e.message : String(e); }
+  var local = {};
+  Object.defineProperty(local, '__a', { value: 5, writable: true, configurable: true, enumerable: true });
+  out.localRead = local.__a;
+  out.localKeys = Object.keys(local).includes('__a');
   lx.on('request', async function () { return ${JSON.stringify(GOOD_URL)}; });
   lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
 })();`;
@@ -479,63 +474,50 @@ test('P2-1 proxy accessor：defineProperty 不提前调用 getter，读取按次
   assert.equal(out.read2, 42);
   assert.equal(out.getsAfterReads, 2, '每次读取应调用一次 getter');
   assert.equal(out.accDesc, true, 'descriptor 应保留 getter/可配置/可枚举');
-  assert.equal(out.throwCaught, true, 'getter 抛错应正常外抛');
-  assert.equal(out.throwMsg, 'boom');
+  assert.equal(out.localRead, 5);
+  assert.equal(out.localKeys, true);
 });
 
-test('P2-1 proxy preventExtensions/host fetch：不变量成立、delete/覆盖宿主 fetch 不生效', async () => {
+test('P2-1 vm realm 宿主隔离：脚本无宿主 fetch/宿主全局，真实宿主 fetch 不受脚本 delete/覆盖影响；本地 freeze/seal 原生正常', async () => {
   resetAll();
   const realFetchBefore = globalThis.fetch;
-  const name = 'R7 proxy preventExtensions 源';
+  const name = 'R7 vm 宿主隔离源';
   const script = `/* @name ${name} */
 (function () {
   var lx = globalThis.lx;
   var out = {};
   globalThis.__r7Out = out;
-  out.fetchTypeBefore = typeof globalThis.fetch;
-  out.fetchInBefore = ('fetch' in globalThis);
+  out.hostFetchType = typeof globalThis.fetch;
+  out.globalIsSandbox = (globalThis === window && globalThis === self && globalThis === global && globalThis === top && globalThis === parent);
   out.deleteFetch = delete globalThis.fetch;
-  out.fetchTypeAfterDelete = typeof globalThis.fetch;
-  out.fetchInAfterDelete = ('fetch' in globalThis);
+  out.fetchAfterDelete = typeof globalThis.fetch;
   try { globalThis.fetch = 123; } catch (e) { /* ignore */ }
-  out.fetchTypeAfterSet = typeof globalThis.fetch;
-  Object.defineProperty(globalThis, '__r7Nc', { value: 7, configurable: false, enumerable: true });
-  out.ncRead = globalThis.__r7Nc;
-  out.keysBeforeError = false;
-  try { out.keysNcBefore = Object.keys(globalThis).includes('__r7Nc'); } catch (e) { out.keysBeforeError = true; }
-  out.extensibleBefore = Object.isExtensible(globalThis);
-  Object.preventExtensions(globalThis);
-  out.extensibleAfter = Object.isExtensible(globalThis);
-  out.keysAfterError = false;
-  try { out.keysNcAfter = Object.keys(globalThis).includes('__r7Nc'); } catch (e) { out.keysAfterError = true; }
-  try { globalThis.__r7AfterPrevent = 9; } catch (e) { /* ignore */ }
-  out.afterPreventIn = ('__r7AfterPrevent' in globalThis);
-  out.afterPreventRead = typeof globalThis.__r7AfterPrevent;
-  out.deleteFetchAfterPrevent = delete globalThis.fetch;
-  out.fetchTypeFinal = typeof globalThis.fetch;
+  out.fetchAfterSet = typeof globalThis.fetch;
+  out.escapedWrite = false;
+  try { globalThis.__r7EscapedVm = 1; } catch (e) { /* ignore */ }
+  var obj = { a: 1 };
+  Object.freeze(obj);
+  out.frozen = Object.isFrozen(obj);
+  out.freezeWrite = (function () { try { obj.a = 2; } catch (e) { /* ignore */ } return obj.a; })();
+  var sealed = { b: 1 };
+  Object.seal(sealed);
+  out.sealed = Object.isSealed(sealed);
+  out.sealedExt = Object.isExtensible(sealed);
   lx.on('request', async function () { return ${JSON.stringify(GOOD_URL)}; });
   lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
 })();`;
   await importSource(name, script);
   await sleep(20);
   const out = globalThis.__r7Out;
-  assert.ok(out, '脚本应记录 proxy/extensible 结果');
-  assert.equal(out.fetchTypeBefore, 'function');
-  assert.equal(out.fetchInBefore, true);
-  assert.equal(out.deleteFetch, false, 'delete 宿主 fetch 应返回 false');
-  assert.equal(out.fetchTypeAfterDelete, 'function', 'proxy 仍可读内置 fetch');
-  assert.equal(out.fetchInAfterDelete, true);
-  assert.equal(out.fetchTypeAfterSet, 'function', '覆盖宿主 fetch 不应改变 proxy 读取');
+  assert.ok(out, '脚本应记录隔离结果');
+  assert.equal(out.hostFetchType, 'undefined', 'vm sandbox 不暴露宿主 fetch');
+  assert.equal(out.globalIsSandbox, true, 'globalThis/window/self/global/top/parent 均指向 sandbox 全局');
+  assert.equal(out.deleteFetch, true);
+  assert.equal(out.fetchAfterDelete, 'undefined');
+  assert.equal(out.fetchAfterSet, 'number');
   assert.equal(globalThis.fetch, realFetchBefore, '真实宿主 fetch 不得被脚本删除或覆盖');
-  assert.equal(out.ncRead, 7);
-  assert.equal(out.keysBeforeError, false);
-  assert.equal(out.keysNcBefore, true);
-  assert.equal(out.extensibleBefore, true);
-  assert.equal(out.extensibleAfter, false);
-  assert.equal(out.keysAfterError, false, 'preventExtensions 后 Object.keys 不得抛不变量错误');
-  assert.equal(out.keysNcAfter, true);
-  assert.equal(out.afterPreventIn, false);
-  assert.equal(out.afterPreventRead, 'undefined');
-  assert.equal(out.deleteFetchAfterPrevent, false);
-  assert.equal(out.fetchTypeFinal, 'function');
+  assert.equal(out.frozen, true);
+  assert.equal(out.freezeWrite, 1);
+  assert.equal(out.sealed, true);
+  assert.equal(out.sealedExt, false);
 });

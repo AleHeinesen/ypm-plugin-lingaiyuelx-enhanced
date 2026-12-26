@@ -1,25 +1,37 @@
-# 洛雪音源脚本的代次隔离与无 ALS 回退设计
+# 洛雪音源脚本的独立 realm 隔离与无 realm fail-closed 降级
 
 ## 背景
-控制台（Node）通过 `shared/async-context.js` 注入 `AsyncLocalStorage`，可以精确识别脚本 handler 的异步调用链。
-播放器 QuickJS 以及测试模拟的无 ALS 环境没有 `AsyncLocalStorage`，旧 handler 在超时/取消后的 `await`、timer、
-原生 async helper 续体中仍可能调用 `lx.request`。为避免其迟到请求落入新 job 的 trace / allowlist / 网络，
-`shared/luoxue.js` 使用「按代隔离 + 旧代退役」方案。
+控制台（Node）通过 `shared/async-context.js` 注入 `AsyncLocalStorage` 识别脚本 handler 异步调用链。
+无 ALS 时旧 handler 在超时/取消后的异步续体中仍可能调用 `lx.request`；为了彻底隔离旧/新代脚本，
+`shared/luoxue.js` 按宿主能力分两条路径执行：
 
-## 代次隔离
-- 每次脚本执行生成独立 lx 宿主、独立 timerRuntime 与独立 `globalThis` 代理（同时遮蔽 `global`、`window`、`self`、
-  `top`、`parent`、顶层 `this`；`Function` 构造器与 `eval` 也包装在该代上下文内执行）。
-- 代理只读内置基底来自首次加载时捕获的宿主全局快照；脚本的写入、定义、删除只作用于该代 overlay，
-  不发布 lx/代理/函数/包含 lx 的对象载体到真实全局；宿主内置键（如 `fetch`）受保护不可覆盖/删除。
-- 某 job 因超时或 `abandonRequestsOnAbort` 被放弃时，其所属代被退役：旧代 lx 的任何 `lx.request` 异步返回
-  `REQUEST_ABANDONED`，不会进入 trace / allowlist / backend 统计 / fetch；后续新 job 惰性重建新代执行。
-- 跨代只继承纯数据观察值，不继承 lx/载体/函数；旧代读取不到新代 overlay 或真实全局中的新代状态。
+## Node / 有 `node:vm` 的环境：每代独立 JS realm
+- 每次脚本执行用 `node:vm` 的 `vm.createContext` + `vm.Script` 创建全新 sandbox，拥有独立的
+  `globalThis` / `Object` / `Function` / `eval` / `this` 语义；不复用同 realm、不再做标识符遮蔽或 Proxy 补丁。
+- 宿主通过隐藏的一次性 bridge 以受控原语注入 `lx`、`console`、定时器等：
+  - 脚本侧 `lx`、`console`、定时器、`utils` 均为 sandbox 内函数/对象，host 只接收/返回字符串、数字等原语；
+  - 请求 URL、参数、响应、错误经 JSON/原语序列化，宿主对象/函数不进入 sandbox；
+  - sandbox 不暴露宿主 `fetch` 或真实全局对象，`.constructor.constructor('return this')()`、sloppy implicit `this`、
+    Function/eval 等只能拿到本代 sandbox 全局。
+- 旧 handler 被超时/放弃后旧代 lx 退役：任何旧代请求（含旧代全局保留的 `{lx}`/`[lx]`/函数载体）均异步返回
+  `REQUEST_ABANDONED`，不进入 trace / allowlist / backend 统计 / fetch；后续新 job 惰性创建全新 vm 代。
+- `eval` / `Function` 使用 sandbox 原生实现，direct eval 词法作用域、语句完成值、`var` 声明语义保持正常。
 
-## 已知限制：重建时重新执行脚本顶层代码
-- 每次旧代被放弃/超时后，**下一个请求会重新执行一次完整脚本顶层代码**来构建新代。
-- 因此脚本顶层若包含 `lx.request`、token/订阅拉取、非幂等副作用或本地闭包缓存，超时/取消后会重复一次初始化，
-  闭包内会话缓存会丢失；若二次初始化失败，该源在本次请求中会失败并清理失败代（不泄漏 pending setup/lx）。
-- 评估过“仅旧 handler 未 settle 才重建”与退避/限次：放弃 job 时 handler 通常尚未 settle（否则不会触发放弃），
-  而缓存复用旧代可能让迟到 handler 重新获得可用 lx，存在 P1 风险；因此保留上述重初始化约束，不引入 P1。
-- 产品预期：导入的洛雪脚本应允许顶层初始化被重试一次（不要在顶层做不可恢复的一次性副作用）；
-  控制台 Node 环境优先走 `AsyncLocalStorage` 路径，不走重执行重建。长期应由宿主提供结构化 async context 替代。
+## 无独立 realm（QuickJS 播放器 / `node:vm` 不可用）：fail-closed
+- 不做同 realm 的 Proxy/Function/eval 遮蔽，也不因 handler 被放弃而重新执行脚本。
+- 某 job 被放弃时进入排空（drain/quarantine）：旧 `lx.request` 一律 `REQUEST_ABANDONED`；同源新请求排队等待，
+  不启动新 job，直到旧 raw handler Promise 真正 settle 后清理旧定时器、解除排空并复用原 host（保留初始化状态）。
+- 若旧 handler 永不 settle，排队请求在 deadline 到达时以明确错误 `SOURCE_ISOLATION_TIMEOUT` 失败，绝不与旧 handler
+  并发混淆或将旧请求归入新 job。
+
+## 已知限制：Node vm 路径新代重新执行顶层代码
+- Node/vm 路径旧代被放弃/超时后，下一个请求会创建全新 vm 沙箱并重新执行一次脚本顶层代码：顶层 `lx.request`、
+  token/订阅拉取、非幂等副作用会重跑一次，闭包内会话缓存重置；二次初始化失败会清理失败 setup/lx 并显式失败。
+- 无 realm 的 fail-closed 路径不重执行脚本，因此保留原 host 状态；代价是旧 handler 永不 settle 时该源在隔离排空期
+  只能等待或明确超时失败（fail-closed）。
+- 评估过“仅旧 handler 未 settle 才重建/复用旧 lx”：放弃时 handler 通常尚未 settle，而同 realm 复用无法保证旧
+  异步续体不触达新 job，故不采用；Node/vm 路径以独立 realm 承担隔离成本。
+
+## 测试观察说明
+- 宿主测试通过 `__` 前缀纯数据宿主观察通道读取脚本结果（仅纯 JSON 数据，按代次所有权合并）；
+  lx/代理/函数/包含 lx 的载体、动态 Function/eval 写入、旧代新增 primitive 不向真实全局发布。

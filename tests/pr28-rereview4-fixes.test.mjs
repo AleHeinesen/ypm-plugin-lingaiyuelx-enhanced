@@ -238,7 +238,7 @@ test('P1-1 探针B：旧 handler 原生 async helper 链后 lx.request 被拒（
   lx.on('request', async function (payload) {
     if (payload.action !== 'musicUrl') throw new Error('unsupported');
     if (globalThis.__r4Phase === 'old') {
-      await new Promise(function (resolve) { globalThis.__r4Obs.releaseOld = resolve; });
+      await new Promise(function (resolve) { setTimeout(resolve, 100); });
       await helperA();
       await helperB();
       return await new Promise(function (resolve) {
@@ -286,7 +286,6 @@ test('P1-1 探针B：旧 handler 原生 async helper 链后 lx.request 被拒（
     entry.releaseBackendAllowlist(token2);
     await sleep(30); // 新 job 完成、active 清空后再释放旧 handler
 
-    globalThis.__r4Obs.releaseOld();
     assert.ok(await waitFor(() => globalThis.__r4OldResult), '旧 handler 原生 async helper 链后应到达请求拒绝回调');
     assert.equal(globalThis.__r4OldResult.code, 'REQUEST_ABANDONED', '旧 handler 经原生 async helper 链后请求必须被拒');
     assert.equal(fetchLog.filter((u) => u === OLD_URL).length, 0, '旧 handler 迟到请求不得真实发出');

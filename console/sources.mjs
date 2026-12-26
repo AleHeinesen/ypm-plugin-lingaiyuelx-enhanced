@@ -18,11 +18,14 @@ import {
   isCrossPlatformSupported, CROSS_FALLBACK_RESERVE_MS,
 } from '../shared/lx-cross-source.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import * as nodeVm from 'node:vm';
 import { installAsyncLocalStorage } from '../shared/async-context.js';
+import { installVmModule } from '../shared/realm-context.js';
 import { validateEvaluationBackends } from './backends.mjs';
 
 // 控制台（Node 18+ 通用）静态注入 ALS；不依赖 Node 20.16+ 才有的动态内置模块 API。
 installAsyncLocalStorage(AsyncLocalStorage);
+installVmModule(nodeVm);
 
 const SUBSCRIPTION_REPOS = [
   {
