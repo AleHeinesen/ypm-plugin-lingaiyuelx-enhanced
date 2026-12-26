@@ -447,26 +447,36 @@ export async function profile() {
   return { name: acct.name, imageUrl: acct.imageUrl, badges: [LABEL[name]] };
 }
 
-/** 播放器原生扫码登录：按面板「登录平台」设置（缺省当前平台）扫码，成功后账号入账号表并成为当前平台。加新账号走面板退出→选平台→登录，不从菜单进。 */
+/** 播放器原生多方式登录：支持弹窗内直接切换平台（网易云 / QQ音乐）与各平台官方登录方式。 */
 export async function signIn() {
   honorClear();
   const chosen = typeof host !== 'undefined' && typeof host.setting === 'function'
     ? String(host.setting('signInProvider') || '').trim()
     : '';
-  const name = PROVIDERS.includes(chosen) ? chosen : (effectiveProvider() || PRIMARY);
+  let name = PROVIDERS.includes(chosen) ? chosen : (effectiveProvider() || PRIMARY);
   enterCallBudget(9 * 60 * 1000);
-  for (const other of PROVIDERS) {
-    if (other === name) continue;
-    try {
-      if (typeof registry[other].cancelSignIn === 'function') registry[other].cancelSignIn();
-    } catch (_) { /* 取消失败不影响本次登录 */ }
+  const groups = [
+    { id: 'netease', label: LABEL.netease },
+    { id: 'qq', label: LABEL.qq },
+  ];
+  while (true) {
+    for (const other of PROVIDERS) {
+      if (other === name) continue;
+      try {
+        if (typeof registry[other].cancelSignIn === 'function') registry[other].cancelSignIn();
+      } catch (_) { /* 取消失败不影响本次登录 */ }
+    }
+    const value = await registry[name].signIn({ groups, activeGroup: name });
+    if (value && value.__switchGroup && PROVIDERS.includes(value.__switchGroup)) {
+      name = value.__switchGroup;
+      continue;
+    }
+    if (!value) return null;
+    store.set('shownProvider', name);
+    store.set('lastSignInProvider', name);
+    activateLocalProvider(name);
+    return { ...value, id: encode(name, value.id), name: value.name };
   }
-  const value = await registry[name].signIn();
-  if (!value) return null;
-  store.set('shownProvider', name);
-  store.set('lastSignInProvider', name);
-  activateLocalProvider(name);
-  return { ...value, id: encode(name, value.id), name: value.name };
 }
 
 /** 原生退出当前平台账号：清掉当前会话与活跃指针，账号保留在账号表，随时可在右键菜单切回。 */
