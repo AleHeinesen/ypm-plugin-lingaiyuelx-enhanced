@@ -83,11 +83,16 @@ function findInstalledRoot(id) {
   return roots[0];
 }
 
-const explicitDataDir = cleanDir(argValue('--data-dir') || process.env.DATA_DIR);
+const explicitDataDir = cleanDir(argValue('--data-dir') || process.env.YPM_PLUGIN_DATA_DIR || process.env.DATA_DIR);
 const rootFromPlugin = parentRoot(PLUGIN_DIR, 'plugins');
 const rootFromData = parentRoot(explicitDataDir, 'plugin-data');
-const ROOT = cleanDir(process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromData || findInstalledRoot(PLUGIN_ID);
+const ROOT = cleanDir(process.env.YPM_DATA_DIR || process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromData || findInstalledRoot(PLUGIN_ID);
 const DATA_DIR = explicitDataDir || path.join(ROOT, 'plugin-data', PLUGIN_ID);
+const PLUGIN_TMP_DIR = path.join(DATA_DIR, '.tmp');
+function ensurePluginTmpDir() {
+  try { mkdirSync(PLUGIN_TMP_DIR, { recursive: true }); } catch (_) {}
+  return PLUGIN_TMP_DIR;
+}
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const DIAG_LOG_FILE = path.join(DATA_DIR, 'files', 'logs', 'diagnostics.log');
 const HOST_LOG_FILE = path.join(ROOT, 'logs', 'app.log');
@@ -635,7 +640,7 @@ const server = http.createServer(async (req, res) => {
         title: '小林的音源扩展 · 终端日志',
         // 工作目录放临时目录：放插件目录会占着 console/ 子目录，
         // 卸载时删不干净，残留空目录会被宿主当成缺 plugin.json 的坏插件。
-        cwd: tmpdir(),
+        cwd: ensurePluginTmpDir(),
       });
       const attempts = [plan, ...(plan.fallbacks || [])];
       const failures = [];
@@ -649,7 +654,7 @@ const server = http.createServer(async (req, res) => {
               detached: true,
               stdio: 'ignore',
               windowsHide: false,
-              cwd: attempt.cwd || tmpdir(),
+              cwd: attempt.cwd || ensurePluginTmpDir(),
             });
           } catch (e) {
             return resolve({ ok: false, error: e && e.message ? e.message : String(e) });

@@ -821,6 +821,20 @@ export async function renamePlaylist({ id: value, name } = {}) {
   return api.renamePlaylist({ id, name });
 }
 
+export async function updatePlaylist({ id: value, name, description, tags } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.updatePlaylist !== "function") throw unsupportedOperation();
+  return api.updatePlaylist({ id, name, description, tags });
+}
+
+export async function updatePlaylistCover({ id: value, dataBase64, mimeType, fileName } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.updatePlaylistCover !== "function") throw unsupportedOperation();
+  return api.updatePlaylistCover({ id, dataBase64, mimeType, fileName });
+}
+
 export async function deletePlaylist({ id: value } = {}) {
   enterCallBudget();
   const { api, id } = target(value);

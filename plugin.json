@@ -1,7 +1,7 @@
 {
   "id": "multisource",
   "name": "小林的音源扩展",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "author": "Linmord",
   "repository": "https://github.com/AleHeinesen/ypm-plugin-lingaiyuelx-enhanced",
   "minAppVersion": "3.2.0",
@@ -21,6 +21,7 @@
       "clientlog.music.163.com",
       "interfacepc.music.163.com",
       "music.163.com",
+      "nosup-hz1.127.net",
       "u.y.qq.com",
       "c.y.qq.com",
       "y.qq.com",
