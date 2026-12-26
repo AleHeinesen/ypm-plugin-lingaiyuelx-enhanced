@@ -1519,10 +1519,10 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     return { text: out, pending: [] };
   }
   function utf8DecodeWithState(bytes, fatal, ignoreBOM, stream, state) {
-    var pending = state && state.pending && state.pending.length ? state.pending : [];
+    var pending = state && state._pending && state._pending.length ? state._pending : [];
     var combined = pending.length ? pending.concat(Array.prototype.slice.call(bytes)) : Array.prototype.slice.call(bytes);
-    if (state) state.pending = [];
-    if (!ignoreBOM && state && !state.bomDone) {
+    if (state) state._pending = [];
+    if (!ignoreBOM && state && !state._bomDone) {
       if (combined.length < 3) {
         var bom = [0xef, 0xbb, 0xbf];
         var prefixOk = true;
@@ -1530,24 +1530,24 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
           if (combined[bi] !== bom[bi]) { prefixOk = false; break; }
         }
         if (prefixOk && stream) {
-          state.pending = combined;
+          state._pending = combined;
           return '';
         }
-        state.bomDone = true;
+        state._bomDone = true;
       } else {
         if (combined[0] === 0xef && combined[1] === 0xbb && combined[2] === 0xbf) combined = combined.slice(3);
-        state.bomDone = true;
+        state._bomDone = true;
       }
     } else if (state && ignoreBOM) {
-      state.bomDone = true;
+      state._bomDone = true;
     }
     if (!combined.length) return '';
     var res = utf8DecodeChunk(new Uint8Array(combined), fatal, stream);
-    if (state && res.pending.length) state.pending = res.pending;
+    if (state && res.pending.length) state._pending = res.pending;
     return res.text;
   }
   function utf8DecodeBytes(bytes, fatal, ignoreBOM) {
-    return utf8DecodeWithState(new Uint8Array(bytes), fatal, Boolean(ignoreBOM), false, { pending: [], bomDone: Boolean(ignoreBOM) });
+    return utf8DecodeWithState(new Uint8Array(bytes), fatal, Boolean(ignoreBOM), false, { _pending: [], _bomDone: Boolean(ignoreBOM) });
   }
   function TextEncoder() {}
   TextEncoder.prototype.encoding = 'utf-8';
@@ -1592,6 +1592,7 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     }
     return { read: read, written: written };
   };
+  // 仅支持 UTF-8 标签（utf-8/utf8/unicode-1-1-utf-8）；其它 label 按标准抛 RangeError。
   function TextDecoder(label, options) {
     var enc = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
     if (enc === 'utf8' || enc === 'utf-8' || enc === 'unicode-1-1-utf-8') enc = 'utf-8';
@@ -1601,7 +1602,8 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     this.fatal = Boolean(options.fatal);
     this.ignoreBOM = Boolean(options.ignoreBOM);
     this._pending = [];
-    this._bomDone = this.ignoreBOM;
+    this._bomDone = false;
+    this._streaming = false;
   }
   TextDecoder.prototype.decode = function (input, options) {
     var opts = options || {};
@@ -1614,13 +1616,31 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
     else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     else throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
+    var wasStreaming = this._streaming === true;
+    if (!stream) {
+      if (!wasStreaming) {
+        this._pending = [];
+        this._bomDone = ignoreBOM;
+      }
+      this._streaming = false;
+    } else if (!wasStreaming) {
+      this._pending = [];
+      this._bomDone = ignoreBOM;
+      this._streaming = true;
+    }
     try {
       return utf8DecodeWithState(bytes, fatal, ignoreBOM, stream, this);
     } catch (e) {
       this._pending = [];
+      this._streaming = false;
+      this._bomDone = false;
       throw e;
     } finally {
-      if (!stream) this._pending = [];
+      if (!stream) {
+        this._pending = [];
+        this._streaming = false;
+        this._bomDone = false;
+      }
     }
   };
   globalThis.TextEncoder = TextEncoder;
@@ -1813,32 +1833,40 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     target.search = data.search || '';
     target.hash = data.hash || '';
   }
-  function rebuildUrlHref(p) {
-    var auth = '';
-    if (p.username || p.password) auth = p.username + (p.password ? ':' + p.password : '') + '@';
-    var path = p.pathname || '/';
-    if (path.charAt(0) !== '/') path = '/' + path;
-    return p.protocol + '//' + auth + p.host + path + p.search + p.hash;
+  function urlToStringValue(value) {
+    if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+    return String(value);
   }
   function URL(input, base) {
-    var data = urlDataFromJson(B.urlParse(String(input), base === undefined || base === null ? undefined : String(base)));
+    var inputText = urlToStringValue(input);
+    var baseText = base === undefined || base === null ? undefined : urlToStringValue(base);
+    var data = urlDataFromJson(B.urlParse(inputText, baseText));
     if (!data) throw new TypeError('Invalid URL');
     this._p = {};
+    this._searchParams = null;
     copyUrlParts(this._p, data);
     this._bindSearchParams();
   }
   URL.prototype._bindSearchParams = function () {
+    if (this._searchParams) {
+      this._searchParams._parseFromString(this._p.search);
+      return;
+    }
     var that = this;
     this._searchParams = new URLSearchParams(this._p.search, function (text) {
       that._applyUrlSet('search', text ? '?' + text : '', false);
     });
   };
+  URL.prototype._syncSearchParams = function () {
+    if (this._searchParams) this._searchParams._parseFromString(this._p.search);
+  };
   URL.prototype._applyUrlSet = function (prop, value, syncSearchParams) {
+    var text = urlToStringValue(value);
     var data;
-    try { data = urlDataFromJson(B.urlSet(this._p.href, prop, String(value))); } catch (_) { return false; }
+    try { data = urlDataFromJson(B.urlSet(this._p.href, prop, text)); } catch (_) { return false; }
     if (!data) return false;
     copyUrlParts(this._p, data);
-    if (syncSearchParams) this._bindSearchParams();
+    if (syncSearchParams) this._syncSearchParams();
     return true;
   };
   URL.prototype.toString = function () { return this._p.href; };
@@ -1847,9 +1875,9 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     href: {
       get: function () { return this._p.href; },
       set: function (v) {
-        var u = new URL(String(v));
+        var u = new URL(urlToStringValue(v));
         copyUrlParts(this._p, u._p);
-        this._bindSearchParams();
+        this._syncSearchParams();
       }
     },
     origin: { get: function () { return this._p.origin; } },
@@ -2102,13 +2130,31 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
     return out;
   }
-  function clampSliceIndex(value, len, fallback) {
+  function bufferRangeError(message) {
+    var e = new RangeError(message || 'The value is out of range');
+    e.code = 'ERR_OUT_OF_RANGE';
+    return e;
+  }
+  function bufferArgTypeError(message) {
+    var e = new TypeError(message || 'Invalid argument type');
+    e.code = 'ERR_INVALID_ARG_TYPE';
+    return e;
+  }
+  function bufferStartOffset(value) {
+    if (value === undefined) return 0;
     var n = Number(value);
-    if (!isFinite(n)) n = fallback;
+    if (Number.isNaN(n)) return 0;
     n = n < 0 ? Math.ceil(n) : Math.floor(n);
-    if (n < 0) n = len + n;
-    if (n < 0) n = 0;
-    if (n > len) n = len;
+    if (n < 0) return 0;
+    return n;
+  }
+  function bufferEndOffset(value, len) {
+    if (value === undefined) return len;
+    var n = Number(value);
+    if (Number.isNaN(n)) return 0;
+    n = n < 0 ? Math.ceil(n) : Math.floor(n);
+    if (n < 0) return 0;
+    if (n > len) return len;
     return n;
   }
   class Buffer extends Uint8Array {
@@ -2124,8 +2170,9 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     }
     toString(encoding, start, end) {
       var len = this.length;
-      var s = start === undefined ? 0 : clampSliceIndex(start, len, 0);
-      var e = end === undefined ? len : clampSliceIndex(end, len, len);
+      var s = bufferStartOffset(start);
+      if (s > len) s = len;
+      var e = bufferEndOffset(end, len);
       if (e <= s) return '';
       var bytes = new Uint8Array(this.buffer, this.byteOffset + s, e - s);
       var enc = encodingName(encoding);
@@ -2147,24 +2194,56 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     }
     copy(target, targetStart, sourceStart, sourceEnd) {
       var targetLen = target && typeof target.length === 'number' ? target.length : 0;
-      var ts = targetStart === undefined ? 0 : clampSliceIndex(targetStart, targetLen, 0);
-      var ss = sourceStart === undefined ? 0 : clampSliceIndex(sourceStart, this.length, 0);
-      var se = sourceEnd === undefined ? this.length : clampSliceIndex(sourceEnd, this.length, this.length);
-      var count = Math.min(se - ss, targetLen - ts);
+      var tsRaw = targetStart === undefined ? 0 : Number(targetStart);
+      var ssRaw = sourceStart === undefined ? 0 : Number(sourceStart);
+      var seRaw = sourceEnd === undefined ? this.length : Number(sourceEnd);
+      if (tsRaw < 0) throw bufferRangeError('The value of "targetStart" is out of range. It must be >= 0.');
+      if (ssRaw < 0) throw bufferRangeError('The value of "sourceStart" is out of range. It must be >= 0 && <= ' + this.length + '.');
+      if (seRaw < 0) throw bufferRangeError('The value of "sourceEnd" is out of range. It must be >= 0.');
+      var ts = tsRaw >>> 0;
+      var ss = ssRaw >>> 0;
+      var se = seRaw >>> 0;
+      if (ss > this.length) throw bufferRangeError('The value of "sourceStart" is out of range. It must be >= 0 && <= ' + this.length + '.');
+      var end = Math.min(se, this.length);
+      var count = Math.min(end - ss, targetLen - ts);
       if (count <= 0) return 0;
       for (var i = 0; i < count; i++) target[ts + i] = this[ss + i];
       return count;
     }
     fill(value, offset, end, encoding) {
-      var start = offset === undefined ? 0 : clampSliceIndex(offset, this.length, 0);
-      var finish = end === undefined ? this.length : clampSliceIndex(end, this.length, this.length);
-      var bytes;
-      if (finish <= start) return this;
+      if (encoding === undefined && typeof value === 'string') {
+        if (typeof end === 'string') {
+          encoding = end;
+          end = undefined;
+        }
+        if (typeof offset === 'string') {
+          encoding = offset;
+          offset = 0;
+          end = undefined;
+        }
+      }
+      var start;
+      if (offset === undefined) {
+        start = 0;
+        end = undefined;
+      } else {
+        if (typeof offset !== 'number') throw bufferArgTypeError('The "offset" argument must be of type number');
+        if (!isFinite(offset) || offset < 0 || Math.floor(offset) !== offset) throw bufferRangeError('The value of "offset" is out of range.');
+        start = offset;
+      }
+      var finish;
+      if (end === undefined) finish = this.length;
+      else {
+        if (typeof end !== 'number') throw bufferArgTypeError('The "end" argument must be of type number');
+        if (!isFinite(end) || end < 0 || Math.floor(end) !== end || end > this.length) throw bufferRangeError('The value of "end" is out of range.');
+        finish = end;
+      }
+      if (start >= finish || start >= this.length) return this;
       if (typeof value === 'number') {
         for (var i = start; i < finish; i++) this[i] = value & 255;
         return this;
       }
-      bytes = bytesFromString(String(value), encoding);
+      var bytes = bytesFromString(String(value), encoding);
       if (!bytes.length) return this;
       for (var j = start; j < finish; j++) this[j] = bytes[(j - start) % bytes.length] || 0;
       return this;

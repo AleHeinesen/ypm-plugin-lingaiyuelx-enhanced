@@ -312,7 +312,7 @@ test('P2-3 URL setter 规范化与 searchParams 同步', { timeout: 10000 }, asy
   assert.equal(out.sandbox, true);
 });
 
-test('P2-4 Buffer.toString/copy/fill 越界与负索引 clamp', { timeout: 10000 }, async () => {
+test('P2-4 Buffer toString/copy/fill 越界与负索引对齐 Node 语义', { timeout: 10000 }, async () => {
   const out = await runScript('R10 buffer bounds', `
     var b = Buffer.from('abcdef');
     out.full = b.toString('utf8', 0, 100);
@@ -327,25 +327,29 @@ test('P2-4 Buffer.toString/copy/fill 越界与负索引 clamp', { timeout: 10000
     out.hexNeg = h.toString('hex', -1);
     out.hexBeyond = h.toString('hex', 10, 20);
     var t = Buffer.alloc(4);
-    out.copyNeg = Buffer.from([1, 2, 3, 4]).copy(t, -1, 1, 3) + '|' + Array.from(t).join(',');
-    var f = Buffer.alloc(4); f.fill(7, -2);
-    out.fillNeg = Array.from(f).join(',');
-    var f2 = Buffer.alloc(4); f2.fill(7, 0, 100);
-    out.fillBeyond = Array.from(f2).join(',');
+    var copyErr = '';
+    try { Buffer.from([1, 2, 3, 4]).copy(t, -1, 1, 3); } catch (e) { copyErr = e.name + ':' + e.code; }
+    out.copyNeg = copyErr;
+    var fillErr = '';
+    try { Buffer.alloc(4).fill(7, -2); } catch (e) { fillErr = e.name + ':' + e.code; }
+    out.fillNeg = fillErr;
+    var fillEndErr = '';
+    try { Buffer.alloc(4).fill(7, 0, 100); } catch (e) { fillEndErr = e.name + ':' + e.code; }
+    out.fillBeyond = fillEndErr;
   `);
   assert.equal(out.full, 'abcdef');
-  assert.equal(out.neg, 'ef');
+  assert.equal(out.neg, 'abcdef');
   assert.equal(out.startGt, '');
   assert.equal(out.negStart, 'ab');
-  assert.equal(out.negEnd, 'abcd');
+  assert.equal(out.negEnd, '');
   assert.equal(out.bothOut, '');
   assert.equal(out.nanStart, 'abc');
-  assert.equal(out.nanEnd, 'cdef');
-  assert.equal(out.hexNeg, '03');
+  assert.equal(out.nanEnd, '');
+  assert.equal(out.hexNeg, '010203');
   assert.equal(out.hexBeyond, '');
-  assert.equal(out.copyNeg, '1|0,0,0,2');
-  assert.equal(out.fillNeg, '0,0,7,7');
-  assert.equal(out.fillBeyond, '7,7,7,7');
+  assert.equal(out.copyNeg, 'RangeError:ERR_OUT_OF_RANGE');
+  assert.equal(out.fillNeg, 'RangeError:ERR_OUT_OF_RANGE');
+  assert.equal(out.fillBeyond, 'RangeError:ERR_OUT_OF_RANGE');
 });
 
 test('P2-5 structuredClone 防 __proto__ 污染、保留 Error 与 Buffer', { timeout: 10000 }, async () => {

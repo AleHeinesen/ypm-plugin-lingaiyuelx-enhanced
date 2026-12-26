@@ -17,6 +17,8 @@
   `URL`/`URLSearchParams`、`AbortController`/`AbortSignal`（含 `AbortSignal.abort/any/timeout`，可桥接 `lx.request` 取消并清理监听）、
   `structuredClone`、`performance.now`、`crypto.getRandomValues/randomUUID`、受限 Node 风格 `Buffer`
   （`from`/`alloc`/`allocUnsafe`/`concat`/`isBuffer`、`toString`/`slice`/`equals`/`copy`/`fill` 与 Uint8Array 继承）。
+  `TextDecoder` 仅支持 UTF-8 标签（`utf-8`/`utf8`/`unicode-1-1-utf-8`），其它 label 抛 `RangeError`；
+  非流式 `decode` 每次重新处理 BOM（除 `ignoreBOM:true`），`{stream:true}` 分块暂存与结束 flush 保持状态一致。
   这些全局的构造器/原型均属于本代 sandbox；宿主桥只返回 JSON/primitive/hex 字符串（URL 解析结果也仅返回 JSON 字段），
   不透传宿主 URL/Crypto/AbortController/Buffer 对象或函数。`fetch`/`process`/`require` 仍保持不可用。
 - 旧 handler 被超时/放弃后旧代 lx 退役：任何旧代请求（含旧代全局保留的 `{lx}`/`[lx]`/函数载体）均异步返回
