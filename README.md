@@ -1,6 +1,16 @@
-# 小林的音源扩展
+# 小林的音源扩展（YesPlayMusic Enhanced 增强版）
 
 ![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)
+
+> **增强衍生版说明**：本仓库是基于 [Linmord/ypm-plugin-lingaiyuelx](https://github.com/Linmord/ypm-plugin-lingaiyuelx) 持续同步上游并增强的独立衍生版，配套 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用，遵循原项目 `MITNC-1.0` 协议。
+>
+> - **一键安装**：打开 YesPlayMusic → **设置 → 插件 → 安装插件**，粘贴 `github.com/AleHeinesen/ypm-plugin-lingaiyuelx-enhanced`
+> - **相对上游新增能力**：
+>   - 统一保留原始四档音质展示（标准 128k / 极高 320k / 无损 FLAC / Hi-Res，过滤 AI/母带等平台修复档位；无论歌曲是否具备均展示四档并清晰标注可用性）
+>   - 修复洛雪回落链路，完整保留 `hires` / `flac24bit` 档位
+>   - 补齐 QQ 音乐与网易云双平台副歌高潮时间点（`chorus`）、专辑评论、楼中楼元数据、专辑/歌手简介与歌手全部歌曲分页排序
+>   - 对齐跨源添加歌单（`acceptExternalTracks`）与播放记录上报开关（`reportPlayback`）
+>   - 每日自动同步上游并打包发布 Release（冲突自动建 Issue）
 
 **YesPlayMusic 3.2.0** 插件：把网易云音乐和 QQ 音乐合成一个入口，共用搜索、歌单与播放；官方音源不可用时，自动回落到洛雪音源。
 
