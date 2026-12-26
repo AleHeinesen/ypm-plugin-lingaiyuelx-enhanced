@@ -9,7 +9,7 @@
 >   - 统一保留原始四档音质展示（标准 128k / 极高 320k / 无损 FLAC / Hi-Res，过滤 AI/母带等平台修复档位；无论歌曲是否具备均展示四档并清晰标注可用性）
 >   - 修复洛雪回落链路，完整保留 `hires` / `flac24bit` 档位
 >   - 补齐 QQ 音乐与网易云双平台副歌高潮时间点（`chorus`）、专辑评论、楼中楼元数据、专辑/歌手简介与歌手全部歌曲分页排序
->   - 对齐跨源添加歌单（`acceptExternalTracks`）与播放记录上报开关（`reportPlayback`）
+>   - 对齐歌单信息编辑（`updatePlaylist`，网易云支持名称/简介/标签，QQ 支持名称与简介）、网易云云端上传封面（`updatePlaylistCover`）、控制台严格隔离至宿主插件数据目录、跨源添加歌单（`acceptExternalTracks`）与播放记录上报开关（`reportPlayback`）
 >   - 每日自动同步上游并打包发布 Release（冲突自动建 Issue）
 
 **YesPlayMusic 3.2.0** 插件：把网易云音乐和 QQ 音乐合成一个入口，共用搜索、歌单与播放；官方音源不可用时，自动回落到洛雪音源。
