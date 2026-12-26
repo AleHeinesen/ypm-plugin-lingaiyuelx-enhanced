@@ -1,5 +1,6 @@
 import { t } from "./i18n.js";
 import { isConsoleAlive } from "../../shared/console-state.js";
+import { playable } from "../../shared/policy.js";
 
 export const list = (value) => Array.isArray(value) ? value : [];
 const arr = (value) => value == null ? [] : Array.isArray(value) ? value : [value];
@@ -174,6 +175,19 @@ export function album(value = {}) {
   return result;
 }
 
+function payPlayField(source) {
+  return source?.pay?.pay_play ?? source?.pay?.payplay ?? source?.pay_play ?? source?.payplay;
+}
+
+function requiresPaidPlay(value, raw = value) {
+  // 支持 songInfo/song_info 等 wrapper 把 pay 放在与包装层同级的响应。
+  // 内层字段优先（pay_play=0 仍覆盖后续规则），仅内层完全缺省时回退外层。
+  const payPlay = payPlayField(value) ?? payPlayField(raw);
+  if (payPlay === undefined || payPlay === null || payPlay === "") return false;
+  const flag = Number(payPlay);
+  return Number.isFinite(flag) && flag > 0;
+}
+
 export function track(raw = {}) {
   const value = raw.songInfo || raw.song_info || raw.musicData || raw.track || raw;
   const id = String(
@@ -197,7 +211,7 @@ export function track(raw = {}) {
     album: album(rawAlbum),
     duration: duration > 0 ? duration : undefined,
     url: id ? `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}` : undefined,
-    unavailable: !id || status === 1 || status === 2 || status === -1,
+    unavailable: playable(!id || status === 1 || status === 2 || status === -1 || requiresPaidPlay(value, raw)),
   };
 }
 
@@ -249,7 +263,7 @@ export function playlistTrack(raw = {}) {
     },
     duration: duration > 0 ? duration : undefined,
     url: `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}`,
-    unavailable: status === 1 || status === 2 || status === -1,
+    unavailable: playable(status === 1 || status === 2 || status === -1 || requiresPaidPlay(value, raw)),
   };
 }
 

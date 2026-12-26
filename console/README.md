@@ -41,7 +41,7 @@ macOS / Linux  sh 启动管理控制台.sh
 
 插件目录在根目录的 `plugins/<id>`，数据目录在 `plugin-data/<id>`。目录名不再写死在启动逻辑里。
 
-node 的位置也会依次尝试 PATH 和各平台常见安装路径（Homebrew、`/usr/bin`、`/snap/bin`）。
+node 的位置也会依次尝试各平台常见安装路径（Homebrew、`/usr/bin`、`/snap/bin`）。Windows 候选顺序为 `C:/Program Files/nodejs/node.exe` → `C:/Program Files (x86)/nodejs/node.exe` → PATH 的 `node`，按顺序启动并在首个成功时停止；如果机器上 Program Files 的 Node 版本过旧（控制台需要 Node.js 18+）或不可用，请更新/卸载该安装或调整安装权限，让启动器继续回退到可用的 Node。
 
 ## 目录
 
