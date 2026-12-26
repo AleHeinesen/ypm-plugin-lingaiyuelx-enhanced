@@ -2,14 +2,14 @@
 
 ![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)
 
-> **增强衍生版说明**：本仓库是基于 [Linmord/ypm-plugin-lingaiyuelx](https://github.com/Linmord/ypm-plugin-lingaiyuelx) 持续优化的社区增强版，推荐搭配 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用，遵循原项目 `MITNC-1.0` 协议。
+> **增强衍生版说明**：基于 [Linmord/ypm-plugin-lingaiyuelx](https://github.com/Linmord/ypm-plugin-lingaiyuelx) 持续优化的社区增强版，推荐搭配 **[YesPlayMusic Enhanced](https://github.com/AleHeinesen/YesPlayMusic-Enhanced)** 使用，遵循原项目 `MITNC-1.0` 协议。
 >
 > - **一键安装**：打开 YesPlayMusic → **设置 → 插件 → 安装插件**，粘贴 `github.com/AleHeinesen/ypm-plugin-lingaiyuelx-enhanced`
-> - **相对原版新增功能**：
->   - **弹窗内双平台全方式登录**：点击登录后直接在弹窗内切换网易云 / QQ 音乐，并支持各平台全部官方登录方式（扫码、短信、密码、网页与 Cookie），无需反复修改插件设置
->   - **统一原始四档音质**：展示标准 128k / 极高 320k / 无损 FLAC / Hi-Res 四档并标注可用性（过滤平台 AI / 母带修复音效，完整保留洛雪回落 Hi-Res）
->   - **双平台评论配图、副歌与资料补全**：支持网易云与 QQ 音乐的副歌高潮标记、歌曲/专辑评论及评论图片与表情、楼中楼回复、专辑与歌手简介、歌手全部歌曲分页排序
->   - **歌单编辑、跨源加歌与隐私开关**：支持编辑歌单信息（网易云支持名称/简介/标签及云端换封面，QQ 支持名称与简介）、跨平台加入歌单，以及可选关闭播放记录上报
+> - **核心增强**：
+>   - **统一原始四档音质 & 洛雪 Hi-Res 保留**：过滤平台 AI / 母带修复音效，并完整保留洛雪回落链路的 Hi-Res 无损档位
+>   - **跨平台歌单互通**：支持将其他音乐源的歌曲直接收入自建歌单
+>   - **双平台副歌、评论与资料补全**：支持网易云与 QQ 音乐的副歌高潮标记、歌曲/专辑评论（含楼中楼与评论配图）以及专辑与歌手简介
+>   - **隐私可控**：支持在插件设置中关闭播放记录上报
 
 **YesPlayMusic 3.2.0** 插件：把网易云音乐和 QQ 音乐合成一个入口，共用搜索、歌单与播放；官方音源不可用时，自动回落到洛雪音源。
 
