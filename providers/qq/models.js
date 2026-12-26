@@ -1,5 +1,6 @@
 import { t } from "./i18n.js";
 import { isConsoleAlive } from "../../shared/console-state.js";
+import { playable } from "../../shared/policy.js";
 
 export const list = (value) => Array.isArray(value) ? value : [];
 const arr = (value) => value == null ? [] : Array.isArray(value) ? value : [value];
@@ -174,6 +175,13 @@ export function album(value = {}) {
   return result;
 }
 
+function requiresPaidPlay(value) {
+  const payPlay = value.pay?.pay_play ?? value.pay?.payplay ?? value.pay_play ?? value.payplay;
+  if (payPlay === undefined || payPlay === null || payPlay === "") return false;
+  const flag = Number(payPlay);
+  return Number.isFinite(flag) && flag > 0;
+}
+
 export function track(raw = {}) {
   const value = raw.songInfo || raw.song_info || raw.musicData || raw.track || raw;
   const id = String(
@@ -197,7 +205,7 @@ export function track(raw = {}) {
     album: album(rawAlbum),
     duration: duration > 0 ? duration : undefined,
     url: id ? `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}` : undefined,
-    unavailable: !id || status === 1 || status === 2 || status === -1,
+    unavailable: playable(!id || status === 1 || status === 2 || status === -1 || requiresPaidPlay(value)),
   };
 }
 
@@ -249,7 +257,7 @@ export function playlistTrack(raw = {}) {
     },
     duration: duration > 0 ? duration : undefined,
     url: `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}`,
-    unavailable: status === 1 || status === 2 || status === -1,
+    unavailable: playable(status === 1 || status === 2 || status === -1 || requiresPaidPlay(value)),
   };
 }
 

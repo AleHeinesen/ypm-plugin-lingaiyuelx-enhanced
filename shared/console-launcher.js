@@ -26,13 +26,13 @@ async function consoleAlive() {
 // node 在各个平台的常见安装位置。
 // 宿主的 spawn 会先查 PATH，再查 Homebrew 等目录，但 GUI 应用继承的 PATH
 // 往往不含 nvm / volta 之类装出来的 node，所以这里再补几个候选。
-function nodeCandidates() {
+export function nodeCandidates() {
   const platform = (typeof host !== "undefined" && host.platform) || "";
   if (platform === "windows") {
     return [
-      "node",
       "C:/Program Files/nodejs/node.exe",
       "C:/Program Files (x86)/nodejs/node.exe",
+      "node",
     ];
   }
   if (platform === "darwin") {
