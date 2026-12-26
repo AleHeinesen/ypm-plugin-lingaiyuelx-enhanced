@@ -1009,6 +1009,59 @@ export async function renamePlaylist({ id: value, name } = {}) {
   });
 }
 
+export async function updatePlaylist({ id: value, name, description } = {}) {
+  requireAccount();
+  const title = String(name ?? '').trim().slice(0, 100);
+  if (!title) fail('unavailable', '歌单名称不能为空');
+  const rawId = String(numeric(value));
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const orderKey = `${key}:${rawId}`;
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const credential = currentCredential();
+    const { dirId } = await resolveOwnedPlaylist(rawId, credential);
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const detail = await cgi('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+      dirid: dirId, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300,
+    }, { session: credential });
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const dirinfo = detail?.dirinfo || detail;
+    if (!dirinfo || Number(dirinfo.dirid) !== dirId) fail('unavailable', 'QQ 音乐未返回这个歌单');
+    const hasDesc = description !== undefined;
+    const desc = String(description ?? '').trim().slice(0, 300);
+    if (hasDesc && desc !== String(dirinfo.desc || '').trim()) {
+      try {
+        await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'EditPlaylist', {
+          dirId,
+          mask: 5,
+          dirNewName: title,
+          dirDesc: desc,
+        }, credential);
+      } catch (_) {
+        // Fallback to name-only mask:1 if QQ rejects mask:5 on this account/dir.
+        await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'EditPlaylist', {
+          dirId,
+          mask: 1,
+          dirNewName: title,
+        }, credential);
+      }
+    } else {
+      await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'EditPlaylist', {
+        dirId,
+        mask: 1,
+        dirNewName: title,
+      }, credential);
+    }
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    invalidatePlaylistData(rawId);
+  });
+}
+
+export async function updatePlaylistCover() {
+  fail('unsupported', 'QQ 音乐暂不支持上传自定义歌单封面');
+}
+
 export async function deletePlaylist({ id: value } = {}) {
   requireAccount();
   const rawId = String(numeric(value));

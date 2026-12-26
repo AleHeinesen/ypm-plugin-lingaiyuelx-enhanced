@@ -4,7 +4,6 @@
 // 为什么需要它：YesPlayMusic 宿主只有一个账号槽位，两个音源的登录无法在应用内切换。
 // 插件能访问 127.0.0.1（已实测），所以把账号管理搬到本地网页，直接读写插件的 storage.json。
 import http from 'node:http';
-import { tmpdir } from 'node:os';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -89,11 +88,16 @@ function findInstalledRoot(id) {
   return roots[0];
 }
 
-const explicitDataDir = cleanDir(argValue('--data-dir') || process.env.DATA_DIR);
+const explicitDataDir = cleanDir(argValue('--data-dir') || process.env.YPM_PLUGIN_DATA_DIR || process.env.DATA_DIR);
 const rootFromPlugin = parentRoot(PLUGIN_DIR, 'plugins');
 const rootFromData = parentRoot(explicitDataDir, 'plugin-data');
-const ROOT = cleanDir(process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromData || findInstalledRoot(PLUGIN_ID);
+const ROOT = cleanDir(process.env.YPM_DATA_DIR || process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromData || findInstalledRoot(PLUGIN_ID);
 const DATA_DIR = explicitDataDir || path.join(ROOT, 'plugin-data', PLUGIN_ID);
+const PLUGIN_TMP_DIR = path.join(DATA_DIR, '.tmp');
+function ensurePluginTmpDir() {
+  try { mkdirSync(PLUGIN_TMP_DIR, { recursive: true }); } catch (_) {}
+  return PLUGIN_TMP_DIR;
+}
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const DIAG_LOG_FILE = path.join(DATA_DIR, 'files', 'logs', 'diagnostics.log');
 
@@ -954,9 +958,9 @@ const server = http.createServer(async (req, res) => {
         argv: terminal.argv,
         // 工作目录放临时目录：放插件目录会占着 console/ 子目录，
         // 卸载时删不干净，残留空目录会被宿主当成缺 plugin.json 的坏插件。
-        cwd: tmpdir(),
+        cwd: ensurePluginTmpDir(),
       });
-      const launched = await launchTerminalPlan(plan, { cwd: tmpdir() });
+      const launched = await launchTerminalPlan(plan, { cwd: ensurePluginTmpDir() });
 
       if (launched.ok) {
         const files = [
