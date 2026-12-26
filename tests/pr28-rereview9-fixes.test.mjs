@@ -776,7 +776,7 @@ test('P1-1 标准全局边界补充：encodeInto/Decoder 视图/表单编码/Buf
     out.badHex = badHex;
     out.sandbox = sp.constructor.constructor('return this')() === globalThis && enc.constructor.constructor('return this')() === globalThis && Buffer.from('x').constructor.constructor('return this')() === globalThis;
   `);
-  assert.deepEqual(out.encInto, { written: 3, bytes: '65,228,189' });
+  assert.deepEqual(out.encInto, { written: 1, bytes: '65,0,0' });
   assert.deepEqual(out.encIntoFull, { read: 3, written: 3, text: 'abc' });
   assert.equal(out.loneSurrogate, '239,191,189');
   assert.equal(out.decView, 'B');

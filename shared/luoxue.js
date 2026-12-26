@@ -30,10 +30,14 @@ import {
 } from './audio-probe.js';
 
 import { getAsyncLocalStorage, setAsyncLocalStorageForTest } from './async-context.js';
-import { getVmModule, ensureNodeVm } from './realm-context.js';
+import { getVmModule, ensureNodeVm, getNodeCrypto, ensureNodeCrypto, setNodeCryptoForTest } from './realm-context.js';
 
 // Node 环境动态取得独立 realm（node:vm）；QuickJS 等无 node:vm 宿主保持 null，走 fail-closed 隔离。
 await ensureNodeVm();
+// Node 环境注入安全随机源（node:crypto）；缺失时 sandbox crypto 显式失败，不降级 Math.random。
+await ensureNodeCrypto();
+/** 仅用于测试注入/模拟安全随机源。 */
+export { setNodeCryptoForTest };
 
 // 异步调用上下文：用于同步调用栈内识别当前 handler job；无 ALS 的异步续体不依赖全局
 // “单拍 held”猜测旧 job，而是由每代脚本独立的 lx 宿主隔离（旧 job 被放弃时整代宿主退役，
@@ -1019,14 +1023,17 @@ function createHost(name, sandbox, sourceText, options = {}) {
       const requestUrl = typeof url === 'string' ? url : String(url == null ? '' : url);
       let activeTrace = null;
       let requestSettled = false;
-      let cleanupRequestSignal = null;
+      const signalCleanups = [];
+      const cleanupRequestSignals = () => {
+        while (signalCleanups.length) {
+          const fn = signalCleanups.pop();
+          try { fn(); } catch (_) { /* ignore */ }
+        }
+      };
       const done = (err, resp, body) => {
         if (requestSettled) return;
         requestSettled = true;
-        if (cleanupRequestSignal) {
-          try { cleanupRequestSignal(); } catch (_) { /* ignore */ }
-          cleanupRequestSignal = null;
-        }
+        cleanupRequestSignals();
         if (typeof callback !== 'function') return;
         const invoke = () => {
           try { callback(err, resp, body); }
@@ -1037,10 +1044,29 @@ function createHost(name, sandbox, sourceText, options = {}) {
         else runInvoke();
       };
       const makeRequestAbortError = (reason) => {
-        const err = new Error(reason && reason.message ? reason.message : 'The operation was aborted');
-        err.name = 'AbortError';
-        err.code = 'ABORT_ERR';
+        let message = 'The operation was aborted';
+        let name = 'AbortError';
+        let code = 'ABORT_ERR';
+        if (reason !== undefined && reason !== null) {
+          if (typeof reason === 'string') {
+            if (reason) message = reason;
+          } else if (typeof reason === 'object') {
+            if (reason.message !== undefined && reason.message !== null && String(reason.message) !== '') message = String(reason.message);
+            else {
+              try { const text = String(reason); if (text && text !== '[object Object]') message = text; } catch (_) { /* ignore */ }
+            }
+            if (reason.name && String(reason.name) !== 'Error') name = String(reason.name);
+            if (reason.code) code = String(reason.code);
+          } else message = String(reason);
+        }
+        const err = new Error(message);
+        err.name = name;
+        err.code = code;
         return err;
+      };
+      const scheduleAsync = (fn) => {
+        if (typeof queueMicrotask === 'function') queueMicrotask(fn);
+        else Promise.resolve().then(fn);
       };
       const externalSignal = hostControl && hostControl.signal ? hostControl.signal : null;
       let plan = null;
@@ -1052,9 +1078,7 @@ function createHost(name, sandbox, sourceText, options = {}) {
       };
       if (externalSignal && externalSignal.aborted) {
         const abortErr = makeRequestAbortError(externalSignal.reason);
-        const fireAborted = () => done(abortErr, null, null);
-        if (typeof setTimeout === 'function') setTimeout(fireAborted, 0);
-        else Promise.resolve().then(fireAborted);
+        scheduleAsync(() => done(abortErr, null, null));
         return;
       }
       if (trackBackends) {
@@ -1106,36 +1130,56 @@ function createHost(name, sandbox, sourceText, options = {}) {
           hasContentType = true;
         }
       }
+      let externalAbortScheduled = false;
+      let mergedController = null;
+      const onExternalAbort = () => {
+        if (externalAbortScheduled || requestSettled) return;
+        externalAbortScheduled = true;
+        const abortErr = makeRequestAbortError(externalSignal ? externalSignal.reason : undefined);
+        scheduleAsync(() => {
+          if (requestSettled) return;
+          if (mergedController) {
+            try { mergedController.abort(abortErr); } catch (_) { /* ignore */ }
+          }
+          let canceledBeforeStart = false;
+          if (plan && plan.action === 'run' && !plan.started) {
+            canceledBeforeStart = true;
+            if (typeof backendManager.cancelQueuedRequest === 'function') {
+              try { backendManager.cancelQueuedRequest(plan); } catch (_) { /* ignore */ }
+            }
+          }
+          if (!canceledBeforeStart) finishPlan({ status: 0, error: abortErr });
+          done(abortErr, null, null);
+        });
+      };
+      if (externalSignal && typeof externalSignal.addEventListener === 'function') {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        signalCleanups.push(() => {
+          try { externalSignal.removeEventListener('abort', onExternalAbort); } catch (_) { /* ignore */ }
+        });
+      }
       const startFetch = () => {
+        if (requestSettled || externalAbortScheduled) return;
+        if (externalSignal && externalSignal.aborted) {
+          onExternalAbort();
+          return;
+        }
         // 超时从真正开始 fetch 起算：maxConcurrent / minIntervalMs 排队时间不计入请求超时
         const timeoutSignal = AbortSignal.timeout(cappedTimeoutMs(requestTimeout));
         let requestSignal = timeoutSignal;
         if (externalSignal) {
-          if (externalSignal.aborted) {
-            const abortErr = makeRequestAbortError(externalSignal.reason);
-            finishPlan({ status: 0, error: abortErr });
-            done(abortErr, null, null);
-            return;
-          }
           if (typeof AbortController === 'function') {
             const merged = new AbortController();
-            const onExternalAbort = () => {
-              const abortErr = makeRequestAbortError(externalSignal.reason);
-              try { merged.abort(abortErr); } catch (_) { /* ignore */ }
-              finishPlan({ status: 0, error: abortErr });
-              done(abortErr, null, null);
-            };
+            mergedController = merged;
             const onTimeoutAbort = () => {
               try { merged.abort(timeoutSignal.reason); } catch (_) {
                 try { merged.abort(); } catch (__) { /* ignore */ }
               }
             };
-            externalSignal.addEventListener('abort', onExternalAbort, { once: true });
             timeoutSignal.addEventListener('abort', onTimeoutAbort, { once: true });
-            cleanupRequestSignal = () => {
-              try { externalSignal.removeEventListener('abort', onExternalAbort); } catch (_) { /* ignore */ }
+            signalCleanups.push(() => {
               try { timeoutSignal.removeEventListener('abort', onTimeoutAbort); } catch (_) { /* ignore */ }
-            };
+            });
             requestSignal = merged.signal;
           } else {
             requestSignal = externalSignal;
@@ -1394,32 +1438,77 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     }
     return new Uint8Array(out);
   }
-  function utf8DecodeBytes(bytes, fatal, ignoreBOM) {
+  function utf8DecodeChunk(bytes, fatal, stream) {
     var out = '';
     var i = 0;
-    if (!ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) i = 3;
-    while (i < bytes.length) {
+    var n = bytes.length;
+    while (i < n) {
       var b0 = bytes[i];
       if (b0 < 0x80) { out += String.fromCharCode(b0); i++; continue; }
-      var need = 0, cp = 0, min = 0, valid = true;
-      if ((b0 & 0xe0) === 0xc0) { need = 1; cp = b0 & 31; min = 0x80; }
-      else if ((b0 & 0xf0) === 0xe0) { need = 2; cp = b0 & 15; min = 0x800; }
-      else if ((b0 & 0xf8) === 0xf0) { need = 3; cp = b0 & 7; min = 0x10000; }
-      else valid = false;
-      if (valid && i + need >= bytes.length) valid = false;
-      if (valid) {
-        for (var k = 1; k <= need; k++) {
-          var bx = bytes[i + k];
-          if ((bx & 0xc0) !== 0x80) { valid = false; break; }
-          cp = (cp << 6) | (bx & 63);
-        }
-      }
-      if (valid && (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff))) valid = false;
-      if (!valid) {
+      var need = 0;
+      var cp = 0;
+      if (b0 >= 0xc2 && b0 <= 0xdf) { need = 1; cp = b0 & 31; }
+      else if (b0 >= 0xe0 && b0 <= 0xef) { need = 2; cp = b0 & 15; }
+      else if (b0 >= 0xf0 && b0 <= 0xf4) { need = 3; cp = b0 & 7; }
+      else {
         if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
         out += String.fromCharCode(0xfffd);
         i++;
         continue;
+      }
+      var lo = 0x80, hi = 0xbf;
+      if (need === 2) {
+        if (b0 === 0xe0) lo = 0xa0;
+        else if (b0 === 0xed) hi = 0x9f;
+      } else if (need === 3) {
+        if (b0 === 0xf0) lo = 0x90;
+        else if (b0 === 0xf4) hi = 0x8f;
+      }
+      if (i + 1 >= n) {
+        if (stream) return { text: out, pending: Array.prototype.slice.call(bytes, i) };
+        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+        out += String.fromCharCode(0xfffd);
+        return { text: out, pending: [] };
+      }
+      var b1 = bytes[i + 1];
+      if (b1 < lo || b1 > hi) {
+        if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+        out += String.fromCharCode(0xfffd);
+        i++;
+        continue;
+      }
+      cp = (cp << 6) | (b1 & 63);
+      if (need >= 2) {
+        if (i + 2 >= n) {
+          if (stream) return { text: out, pending: Array.prototype.slice.call(bytes, i) };
+          if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+          out += String.fromCharCode(0xfffd);
+          return { text: out, pending: [] };
+        }
+        var b2 = bytes[i + 2];
+        if ((b2 & 0xc0) !== 0x80) {
+          if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+          out += String.fromCharCode(0xfffd);
+          i += 2;
+          continue;
+        }
+        cp = (cp << 6) | (b2 & 63);
+      }
+      if (need === 3) {
+        if (i + 3 >= n) {
+          if (stream) return { text: out, pending: Array.prototype.slice.call(bytes, i) };
+          if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+          out += String.fromCharCode(0xfffd);
+          return { text: out, pending: [] };
+        }
+        var b3 = bytes[i + 3];
+        if ((b3 & 0xc0) !== 0x80) {
+          if (fatal) throw new TypeError('The encoded data was not valid for encoding utf-8');
+          out += String.fromCharCode(0xfffd);
+          i += 3;
+          continue;
+        }
+        cp = (cp << 6) | (b3 & 63);
       }
       if (cp > 0xffff) {
         cp -= 0x10000;
@@ -1427,16 +1516,81 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
       } else out += String.fromCharCode(cp);
       i += need + 1;
     }
-    return out;
+    return { text: out, pending: [] };
+  }
+  function utf8DecodeWithState(bytes, fatal, ignoreBOM, stream, state) {
+    var pending = state && state.pending && state.pending.length ? state.pending : [];
+    var combined = pending.length ? pending.concat(Array.prototype.slice.call(bytes)) : Array.prototype.slice.call(bytes);
+    if (state) state.pending = [];
+    if (!ignoreBOM && state && !state.bomDone) {
+      if (combined.length < 3) {
+        var bom = [0xef, 0xbb, 0xbf];
+        var prefixOk = true;
+        for (var bi = 0; bi < combined.length; bi++) {
+          if (combined[bi] !== bom[bi]) { prefixOk = false; break; }
+        }
+        if (prefixOk && stream) {
+          state.pending = combined;
+          return '';
+        }
+        state.bomDone = true;
+      } else {
+        if (combined[0] === 0xef && combined[1] === 0xbb && combined[2] === 0xbf) combined = combined.slice(3);
+        state.bomDone = true;
+      }
+    } else if (state && ignoreBOM) {
+      state.bomDone = true;
+    }
+    if (!combined.length) return '';
+    var res = utf8DecodeChunk(new Uint8Array(combined), fatal, stream);
+    if (state && res.pending.length) state.pending = res.pending;
+    return res.text;
+  }
+  function utf8DecodeBytes(bytes, fatal, ignoreBOM) {
+    return utf8DecodeWithState(new Uint8Array(bytes), fatal, Boolean(ignoreBOM), false, { pending: [], bomDone: Boolean(ignoreBOM) });
   }
   function TextEncoder() {}
   TextEncoder.prototype.encoding = 'utf-8';
   TextEncoder.prototype.encode = function (input) { return utf8EncodeString(input === undefined ? '' : String(input)); };
   TextEncoder.prototype.encodeInto = function (input, dest) {
-    var bytes = utf8EncodeString(String(input || ''));
-    var n = Math.min(bytes.length, dest.length);
-    for (var i = 0; i < n; i++) dest[i] = bytes[i];
-    return { read: bytes.length === n ? String(input || '').length : Math.floor(n), written: n };
+    if (!(dest instanceof Uint8Array)) throw new TypeError("Failed to execute 'encodeInto' on 'TextEncoder': parameter 2 is not of type 'Uint8Array'");
+    var str = input === undefined ? '' : String(input);
+    var written = 0;
+    var read = 0;
+    var i = 0;
+    while (i < str.length) {
+      var c = str.charCodeAt(i);
+      var width = 1;
+      var cp = c;
+      if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < str.length) {
+          var c2 = str.charCodeAt(i + 1);
+          if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+            cp = ((c - 0xd800) << 10) + (c2 - 0xdc00) + 0x10000;
+            width = 2;
+          } else cp = 0xfffd;
+        } else cp = 0xfffd;
+      } else if (c >= 0xdc00 && c <= 0xdfff) cp = 0xfffd;
+      var need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      if (written + need > dest.length) break;
+      if (need === 1) dest[written++] = cp;
+      else if (need === 2) {
+        dest[written++] = 0xc0 | (cp >> 6);
+        dest[written++] = 0x80 | (cp & 63);
+      } else if (need === 3) {
+        dest[written++] = 0xe0 | (cp >> 12);
+        dest[written++] = 0x80 | ((cp >> 6) & 63);
+        dest[written++] = 0x80 | (cp & 63);
+      } else {
+        dest[written++] = 0xf0 | (cp >> 18);
+        dest[written++] = 0x80 | ((cp >> 12) & 63);
+        dest[written++] = 0x80 | ((cp >> 6) & 63);
+        dest[written++] = 0x80 | (cp & 63);
+      }
+      read += width;
+      i += width;
+    }
+    return { read: read, written: written };
   };
   function TextDecoder(label, options) {
     var enc = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
@@ -1446,26 +1600,104 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     this.encoding = enc;
     this.fatal = Boolean(options.fatal);
     this.ignoreBOM = Boolean(options.ignoreBOM);
+    this._pending = [];
+    this._bomDone = this.ignoreBOM;
   }
   TextDecoder.prototype.decode = function (input, options) {
-    if (input === undefined || input === null) return '';
+    var opts = options || {};
+    var stream = Boolean(opts.stream);
+    var fatal = opts.fatal === undefined ? this.fatal : Boolean(opts.fatal);
+    var ignoreBOM = opts.ignoreBOM === undefined ? this.ignoreBOM : Boolean(opts.ignoreBOM);
+    if ((input === undefined || input === null) && stream) return '';
     var bytes;
-    if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
+    if (input === undefined || input === null) bytes = new Uint8Array(0);
+    else if (input instanceof ArrayBuffer) bytes = new Uint8Array(input);
     else if (ArrayBuffer.isView(input)) bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     else throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The provided value is not of type '(ArrayBuffer or ArrayBufferView)'");
-    var opts = options || {};
-    return utf8DecodeBytes(bytes, opts.fatal === undefined ? this.fatal : Boolean(opts.fatal), opts.ignoreBOM === undefined ? this.ignoreBOM : Boolean(opts.ignoreBOM));
+    try {
+      return utf8DecodeWithState(bytes, fatal, ignoreBOM, stream, this);
+    } catch (e) {
+      this._pending = [];
+      throw e;
+    } finally {
+      if (!stream) this._pending = [];
+    }
   };
   globalThis.TextEncoder = TextEncoder;
   globalThis.TextDecoder = TextDecoder;
+  function wellFormedString(value) {
+    var s = value === undefined || value === null ? '' : String(value);
+    var out = '';
+    for (var i = 0; i < s.length; i++) {
+      var c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        if (i + 1 < s.length) {
+          var c2 = s.charCodeAt(i + 1);
+          if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+            out += s.charAt(i) + s.charAt(i + 1);
+            i++;
+            continue;
+          }
+        }
+        out += String.fromCharCode(0xfffd);
+      } else if (c >= 0xdc00 && c <= 0xdfff) out += String.fromCharCode(0xfffd);
+      else out += s.charAt(i);
+    }
+    return out;
+  }
+  function hexByteUpper(n) {
+    var h = n.toString(16).toUpperCase();
+    return h.length < 2 ? '0' + h : h;
+  }
+  function hexValueAt(str, index) {
+    if (index < 0 || index >= str.length) return -1;
+    var c = str.charCodeAt(index);
+    if (c >= 0x30 && c <= 0x39) return c - 0x30;
+    if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+    if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+    return -1;
+  }
   function encodeFormComponent(s) {
-    return encodeURIComponent(String(s)).replace(/%20/g, '+').replace(/[!'()~]/g, function (c) {
-      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
-    });
+    var bytes = utf8EncodeString(wellFormedString(s));
+    var out = '';
+    for (var i = 0; i < bytes.length; i++) {
+      var b = bytes[i];
+      if (b === 0x20) out += '+';
+      else if (b === 0x2a || b === 0x2d || b === 0x2e || b === 0x5f || (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)) out += String.fromCharCode(b);
+      else out += '%' + hexByteUpper(b);
+    }
+    return out;
   }
   function decodeFormComponent(s) {
-    var raw = String(s).split('+').join(' ');
-    try { return decodeURIComponent(raw); } catch (_) { return raw; }
+    var raw = wellFormedString(s);
+    var bytes = [];
+    for (var i = 0; i < raw.length; i++) {
+      var c = raw.charCodeAt(i);
+      if (c === 0x2b) { bytes.push(0x20); continue; }
+      if (c === 0x25 && i + 2 < raw.length) {
+        var h1 = hexValueAt(raw, i + 1);
+        var h2 = hexValueAt(raw, i + 2);
+        if (h1 >= 0 && h2 >= 0) {
+          bytes.push((h1 << 4) | h2);
+          i += 2;
+          continue;
+        }
+      }
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < raw.length) {
+        var c2 = raw.charCodeAt(i + 1);
+        if (c2 >= 0xdc00 && c2 <= 0xdfff) {
+          var cp = ((c - 0xd800) << 10) + (c2 - 0xdc00) + 0x10000;
+          bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+          i++;
+          continue;
+        }
+      }
+      if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    }
+    return utf8DecodeBytes(new Uint8Array(bytes), false, true);
   }
   function URLSearchParams(init, onChange) {
     this._list = [];
@@ -1478,15 +1710,15 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     } else if (Array.isArray(init) || typeof init[Symbol.iterator] === 'function') {
       var that = this;
       for (var pair of init) {
-        if (pair && pair.length >= 2) that._list.push([String(pair[0]), String(pair[1])]);
+        if (pair && pair.length >= 2) that._list.push([wellFormedString(pair[0]), wellFormedString(pair[1])]);
       }
     } else if (typeof init === 'object') {
       var keys = Object.keys(init);
-      for (var i = 0; i < keys.length; i++) this._list.push([keys[i], String(init[keys[i]])]);
+      for (var i = 0; i < keys.length; i++) this._list.push([wellFormedString(keys[i]), wellFormedString(init[keys[i]])]);
     }
   }
   URLSearchParams.prototype._parseFromString = function (str) {
-    var s = String(str || '');
+    var s = wellFormedString(str || '');
     if (s.charAt(0) === '?') s = s.slice(1);
     this._list = [];
     if (!s) return;
@@ -1503,30 +1735,30 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     if (this._onChange) this._onChange(this.toString());
   };
   URLSearchParams.prototype.append = function (name, value) {
-    this._list.push([String(name), String(value)]);
+    this._list.push([wellFormedString(name), wellFormedString(value)]);
     this._changed();
   };
   URLSearchParams.prototype.delete = function (name) {
-    var target = String(name);
+    var target = wellFormedString(name);
     this._list = this._list.filter(function (p) { return p[0] !== target; });
     this._changed();
   };
   URLSearchParams.prototype.get = function (name) {
-    var target = String(name);
+    var target = wellFormedString(name);
     for (var i = 0; i < this._list.length; i++) if (this._list[i][0] === target) return this._list[i][1];
     return null;
   };
   URLSearchParams.prototype.getAll = function (name) {
-    var target = String(name);
+    var target = wellFormedString(name);
     return this._list.filter(function (p) { return p[0] === target; }).map(function (p) { return p[1]; });
   };
   URLSearchParams.prototype.has = function (name) {
-    var target = String(name);
+    var target = wellFormedString(name);
     return this._list.some(function (p) { return p[0] === target; });
   };
   URLSearchParams.prototype.set = function (name, value) {
-    var target = String(name);
-    var val = String(value);
+    var target = wellFormedString(name);
+    var val = wellFormedString(value);
     var found = false;
     var out = [];
     for (var i = 0; i < this._list.length; i++) {
@@ -1563,6 +1795,24 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
   };
   URLSearchParams.prototype[Symbol.iterator] = URLSearchParams.prototype.entries;
   Object.defineProperty(URLSearchParams.prototype, 'size', { get: function () { return this._list.length; } });
+  function urlDataFromJson(json) {
+    var data = null;
+    try { data = JSON.parse(json); } catch (_) { data = null; }
+    return data && data.ok ? data : null;
+  }
+  function copyUrlParts(target, data) {
+    target.href = data.href;
+    target.origin = data.origin;
+    target.protocol = data.protocol;
+    target.username = data.username || '';
+    target.password = data.password || '';
+    target.host = data.host;
+    target.hostname = data.hostname;
+    target.port = data.port || '';
+    target.pathname = data.pathname;
+    target.search = data.search || '';
+    target.hash = data.hash || '';
+  }
   function rebuildUrlHref(p) {
     var auth = '';
     if (p.username || p.password) auth = p.username + (p.password ? ':' + p.password : '') + '@';
@@ -1571,34 +1821,47 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     return p.protocol + '//' + auth + p.host + path + p.search + p.hash;
   }
   function URL(input, base) {
-    var json = B.urlParse(String(input), base === undefined || base === null ? undefined : String(base));
-    var data = JSON.parse(json);
-    if (!data || !data.ok) throw new TypeError('Invalid URL');
-    this._p = {
-      href: data.href, origin: data.origin, protocol: data.protocol, username: data.username,
-      password: data.password, host: data.host, hostname: data.hostname, port: data.port,
-      pathname: data.pathname, search: data.search, hash: data.hash,
-    };
+    var data = urlDataFromJson(B.urlParse(String(input), base === undefined || base === null ? undefined : String(base)));
+    if (!data) throw new TypeError('Invalid URL');
+    this._p = {};
+    copyUrlParts(this._p, data);
+    this._bindSearchParams();
+  }
+  URL.prototype._bindSearchParams = function () {
     var that = this;
     this._searchParams = new URLSearchParams(this._p.search, function (text) {
-      that._p.search = text ? '?' + text : '';
-      that._p.href = rebuildUrlHref(that._p);
+      that._applyUrlSet('search', text ? '?' + text : '', false);
     });
-  }
+  };
+  URL.prototype._applyUrlSet = function (prop, value, syncSearchParams) {
+    var data;
+    try { data = urlDataFromJson(B.urlSet(this._p.href, prop, String(value))); } catch (_) { return false; }
+    if (!data) return false;
+    copyUrlParts(this._p, data);
+    if (syncSearchParams) this._bindSearchParams();
+    return true;
+  };
   URL.prototype.toString = function () { return this._p.href; };
   URL.prototype.toJSON = function () { return this._p.href; };
   Object.defineProperties(URL.prototype, {
-    href: { get: function () { return this._p.href; }, set: function (v) { var u = new URL(String(v)); this._p = u._p; this._searchParams = u._searchParams; var that = this; this._searchParams._onChange = function (text) { that._p.search = text ? '?' + text : ''; that._p.href = rebuildUrlHref(that._p); }; } },
+    href: {
+      get: function () { return this._p.href; },
+      set: function (v) {
+        var u = new URL(String(v));
+        copyUrlParts(this._p, u._p);
+        this._bindSearchParams();
+      }
+    },
     origin: { get: function () { return this._p.origin; } },
-    protocol: { get: function () { return this._p.protocol; }, set: function (v) { this._p.protocol = String(v).endsWith(':') ? String(v) : String(v) + ':'; this._p.href = rebuildUrlHref(this._p); } },
-    username: { get: function () { return this._p.username; }, set: function (v) { this._p.username = String(v); this._p.href = rebuildUrlHref(this._p); } },
-    password: { get: function () { return this._p.password; }, set: function (v) { this._p.password = String(v); this._p.href = rebuildUrlHref(this._p); } },
-    host: { get: function () { return this._p.host; }, set: function (v) { this._p.host = String(v); this._p.hostname = this._p.host.split(':')[0]; this._p.href = rebuildUrlHref(this._p); } },
-    hostname: { get: function () { return this._p.hostname; }, set: function (v) { this._p.hostname = String(v); this._p.host = this._p.hostname + (this._p.port ? ':' + this._p.port : ''); this._p.href = rebuildUrlHref(this._p); } },
-    port: { get: function () { return this._p.port; }, set: function (v) { this._p.port = String(v); this._p.host = this._p.hostname + (this._p.port ? ':' + this._p.port : ''); this._p.href = rebuildUrlHref(this._p); } },
-    pathname: { get: function () { return this._p.pathname; }, set: function (v) { this._p.pathname = String(v); this._p.href = rebuildUrlHref(this._p); } },
-    search: { get: function () { return this._p.search; }, set: function (v) { var s = String(v); if (s && s.charAt(0) !== '?') s = '?' + s; this._p.search = s; var that = this; this._searchParams._onChange = null; this._searchParams = new URLSearchParams(s, function (text) { that._p.search = text ? '?' + text : ''; that._p.href = rebuildUrlHref(that._p); }); this._p.href = rebuildUrlHref(this._p); } },
-    hash: { get: function () { return this._p.hash; }, set: function (v) { var h = String(v); if (h && h.charAt(0) !== '#') h = '#' + h; this._p.hash = h; this._p.href = rebuildUrlHref(this._p); } },
+    protocol: { get: function () { return this._p.protocol; }, set: function (v) { this._applyUrlSet('protocol', v, false); } },
+    username: { get: function () { return this._p.username; }, set: function (v) { this._applyUrlSet('username', v, false); } },
+    password: { get: function () { return this._p.password; }, set: function (v) { this._applyUrlSet('password', v, false); } },
+    host: { get: function () { return this._p.host; }, set: function (v) { this._applyUrlSet('host', v, false); } },
+    hostname: { get: function () { return this._p.hostname; }, set: function (v) { this._applyUrlSet('hostname', v, false); } },
+    port: { get: function () { return this._p.port; }, set: function (v) { this._applyUrlSet('port', v, false); } },
+    pathname: { get: function () { return this._p.pathname; }, set: function (v) { this._applyUrlSet('pathname', v, false); } },
+    search: { get: function () { return this._p.search; }, set: function (v) { this._applyUrlSet('search', v, true); } },
+    hash: { get: function () { return this._p.hash; }, set: function (v) { this._applyUrlSet('hash', v, false); } },
     searchParams: { get: function () { return this._searchParams; } },
   });
   URL.canParse = function (input, base) { try { new URL(input, base); return true; } catch (_) { return false; } };
@@ -1661,6 +1924,24 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
   AbortController.prototype.abort = function (reason) {
     this.signal._dispatchAbort(reason === undefined ? makeDomError('AbortError', 'This operation was aborted') : reason);
   };
+  function abortReasonErrorJson(reason) {
+    var name = 'AbortError';
+    var message = 'The operation was aborted';
+    var code = 'ABORT_ERR';
+    if (reason !== undefined && reason !== null) {
+      if (typeof reason === 'object') {
+        if (reason.message !== undefined && reason.message !== null && String(reason.message) !== '') message = String(reason.message);
+        else {
+          try { var str = String(reason); if (str && str !== '[object Object]') message = str; } catch (_) {}
+        }
+        if (reason.name && String(reason.name) !== 'Error') name = String(reason.name);
+        if (reason.code) code = String(reason.code);
+      } else {
+        message = String(reason) || message;
+      }
+    }
+    return JSON.stringify({ name: name, message: message, code: code });
+  }
   globalThis.AbortController = AbortController;
   globalThis.AbortSignal = AbortSignalClass;
   function structuredCloneImpl(value, seen) {
@@ -1674,8 +1955,33 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     if (tag === '[object Promise]' || tag === '[object WeakMap]' || tag === '[object WeakSet]' || tag === '[object Symbol]') {
       throw makeDomError('DataCloneError', 'Could not clone value');
     }
-    if (value instanceof Date) return new Date(value.getTime());
-    if (value instanceof RegExp) { var r = new RegExp(value.source, value.flags); r.lastIndex = value.lastIndex; return r; }
+    if (value instanceof Date) { var d = new Date(value.getTime()); seen.set(value, d); return d; }
+    if (value instanceof RegExp) {
+      var r = new RegExp(value.source, value.flags);
+      r.lastIndex = value.lastIndex;
+      seen.set(value, r);
+      return r;
+    }
+    if (value instanceof Error) {
+      var err = new Error(value.message === undefined ? '' : String(value.message));
+      err.name = value.name === undefined ? 'Error' : String(value.name);
+      if (value.stack !== undefined) {
+        try { err.stack = value.stack; } catch (_) {}
+      }
+      seen.set(value, err);
+      var errorKeys = Object.keys(value);
+      for (var ei = 0; ei < errorKeys.length; ei++) {
+        var ek = errorKeys[ei];
+        if (ek === 'name' || ek === 'message' || ek === 'stack') continue;
+        try {
+          Object.defineProperty(err, ek, { value: structuredCloneImpl(value[ek], seen), writable: true, enumerable: true, configurable: true });
+        } catch (_) {}
+      }
+      if (value.cause !== undefined) {
+        try { Object.defineProperty(err, 'cause', { value: structuredCloneImpl(value.cause, seen), writable: true, enumerable: false, configurable: true }); } catch (_) {}
+      }
+      return err;
+    }
     if (value instanceof ArrayBuffer) {
       var ab = value.slice(0);
       seen.set(value, ab);
@@ -1683,7 +1989,11 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     }
     if (ArrayBuffer.isView(value)) {
       var clonedBuffer = structuredCloneImpl(value.buffer, seen);
-      if (value instanceof DataView) return new DataView(clonedBuffer, value.byteOffset, value.byteLength);
+      if (value instanceof DataView) {
+        var dv = new DataView(clonedBuffer, value.byteOffset, value.byteLength);
+        seen.set(value, dv);
+        return dv;
+      }
       var view = new value.constructor(clonedBuffer, value.byteOffset, value.length);
       seen.set(value, view);
       return view;
@@ -1711,7 +2021,15 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     var obj = {};
     seen.set(value, obj);
     var keys = Object.keys(value);
-    for (var j = 0; j < keys.length; j++) obj[keys[j]] = structuredCloneImpl(value[keys[j]], seen);
+    for (var j = 0; j < keys.length; j++) {
+      var key = keys[j];
+      Object.defineProperty(obj, key, {
+        value: structuredCloneImpl(value[key], seen),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
     return obj;
   }
   globalThis.structuredClone = function (value) { return structuredCloneImpl(value, new Map()); };
@@ -1722,8 +2040,14 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     getEntries: function () { return []; }, getEntriesByName: function () { return []; }, getEntriesByType: function () { return []; },
   };
   function fillRandomBytes(bytes) {
-    var hex = B.randomHex(bytes.length);
-    for (var i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16) || 0;
+    var hex;
+    try { hex = B.randomHex(bytes.length); } catch (_) { throw makeDomError('NotSupportedError', 'A secure random source is unavailable'); }
+    if (typeof hex !== 'string' || hex.length < bytes.length * 2) throw makeDomError('NotSupportedError', 'A secure random source is unavailable');
+    for (var i = 0; i < bytes.length; i++) {
+      var pair = hex.substr(i * 2, 2);
+      if (pair.length !== 2 || !/^[0-9a-fA-F]{2}$/.test(pair)) throw makeDomError('NotSupportedError', 'A secure random source is unavailable');
+      bytes[i] = parseInt(pair, 16);
+    }
   }
   function validateRandomArray(arr, method) {
     if (!arr || typeof arr !== 'object' || !ArrayBuffer.isView(arr) || arr instanceof DataView) {
@@ -1742,7 +2066,12 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
       fillRandomBytes(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
       return arr;
     },
-    randomUUID: function () { return B.randomUUID(); },
+    randomUUID: function () {
+      var id;
+      try { id = B.randomUUID(); } catch (_) { throw makeDomError('NotSupportedError', 'A secure random source is unavailable'); }
+      if (typeof id !== 'string') throw makeDomError('NotSupportedError', 'A secure random source is unavailable');
+      return id;
+    },
   };
   function encodingName(enc) { return String(enc || 'utf8').trim().toLowerCase().replace(/_/g, '-'); }
   function bytesFromString(str, encoding) {
@@ -1773,6 +2102,15 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
     for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
     return out;
   }
+  function clampSliceIndex(value, len, fallback) {
+    var n = Number(value);
+    if (!isFinite(n)) n = fallback;
+    n = n < 0 ? Math.ceil(n) : Math.floor(n);
+    if (n < 0) n = len + n;
+    if (n < 0) n = 0;
+    if (n > len) n = len;
+    return n;
+  }
   class Buffer extends Uint8Array {
     constructor(value, byteOffset, length) {
       if (typeof value === 'number') super(value);
@@ -1785,9 +2123,11 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
       else super(0);
     }
     toString(encoding, start, end) {
-      var s = start === undefined ? 0 : start;
-      var e = end === undefined ? this.length : end;
-      var bytes = new Uint8Array(this.buffer, this.byteOffset + s, Math.max(0, e - s));
+      var len = this.length;
+      var s = start === undefined ? 0 : clampSliceIndex(start, len, 0);
+      var e = end === undefined ? len : clampSliceIndex(end, len, len);
+      if (e <= s) return '';
+      var bytes = new Uint8Array(this.buffer, this.byteOffset + s, e - s);
       var enc = encodingName(encoding);
       if (enc === 'utf8' || enc === 'utf-8') return utf8DecodeBytes(bytes, false, false);
       if (enc === 'base64') return btoa(binaryStringFromBytes(bytes));
@@ -1806,23 +2146,26 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
       return true;
     }
     copy(target, targetStart, sourceStart, sourceEnd) {
-      var ts = targetStart === undefined ? 0 : targetStart;
-      var ss = sourceStart === undefined ? 0 : sourceStart;
-      var se = sourceEnd === undefined ? this.length : Math.min(sourceEnd, this.length);
-      var count = Math.min(se - ss, target.length - ts);
+      var targetLen = target && typeof target.length === 'number' ? target.length : 0;
+      var ts = targetStart === undefined ? 0 : clampSliceIndex(targetStart, targetLen, 0);
+      var ss = sourceStart === undefined ? 0 : clampSliceIndex(sourceStart, this.length, 0);
+      var se = sourceEnd === undefined ? this.length : clampSliceIndex(sourceEnd, this.length, this.length);
+      var count = Math.min(se - ss, targetLen - ts);
       if (count <= 0) return 0;
       for (var i = 0; i < count; i++) target[ts + i] = this[ss + i];
       return count;
     }
     fill(value, offset, end, encoding) {
-      var start = offset === undefined ? 0 : offset;
-      var finish = end === undefined ? this.length : end;
+      var start = offset === undefined ? 0 : clampSliceIndex(offset, this.length, 0);
+      var finish = end === undefined ? this.length : clampSliceIndex(end, this.length, this.length);
       var bytes;
+      if (finish <= start) return this;
       if (typeof value === 'number') {
         for (var i = start; i < finish; i++) this[i] = value & 255;
         return this;
       }
       bytes = bytesFromString(String(value), encoding);
+      if (!bytes.length) return this;
       for (var j = start; j < finish; j++) this[j] = bytes[(j - start) % bytes.length] || 0;
       return this;
     }
@@ -1974,14 +2317,15 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
       var entry = { cb: typeof callback === 'function' ? callback : null, signal: signal || null, onAbort: null };
       if (signal && typeof signal.addEventListener === 'function') {
         entry.onAbort = function () {
-          try { B.abortRequest(id, String(signal.reason && signal.reason.message || signal.reason || 'aborted')); } catch (_) {}
+          try { B.abortRequest(id, abortReasonErrorJson(signal.reason)); } catch (_) {}
         };
         if (!signal.aborted) signal.addEventListener('abort', entry.onAbort, { once: true });
       }
       reqEntries[id] = entry;
       if (signal && signal.aborted) {
+        var preAbortJson = abortReasonErrorJson(signal.reason);
         Promise.resolve().then(function () {
-          dispatchCallback(id, JSON.stringify({ name: 'AbortError', message: 'The operation was aborted', code: 'ABORT_ERR' }), '', '');
+          dispatchCallback(id, preAbortJson, '', '');
         });
         return;
       }
@@ -2037,21 +2381,25 @@ const VM_BOOTSTRAP_SOURCE = `(function () {
 })();`;
 
 function vmCryptoRandomBytes(length) {
+  const provider = getNodeCrypto();
+  if (!provider) throw new Error('secure random source unavailable');
   const out = new Uint8Array(length);
-  let filled = 0;
-  try {
-    const webCrypto = typeof globalThis !== 'undefined' ? globalThis.crypto : null;
-    if (webCrypto && typeof webCrypto.getRandomValues === 'function') {
-      while (filled < out.length) {
-        const chunk = out.subarray(filled, Math.min(out.length, filled + 65536));
-        webCrypto.getRandomValues(chunk);
-        filled += chunk.length;
-      }
-      return out;
+  if (typeof provider.randomBytes === 'function') {
+    const bytes = provider.randomBytes(length);
+    if (!bytes || typeof bytes.length !== 'number' || bytes.length < length) throw new Error('secure random source returned insufficient bytes');
+    for (let i = 0; i < length; i++) out[i] = bytes[i] & 255;
+    return out;
+  }
+  if (typeof provider.getRandomValues === 'function') {
+    let filled = 0;
+    while (filled < out.length) {
+      const chunk = out.subarray(filled, Math.min(out.length, filled + 65536));
+      provider.getRandomValues(chunk);
+      filled += chunk.length;
     }
-  } catch (_) { /* fall through to non-crypto fallback */ }
-  for (let i = 0; i < out.length; i++) out[i] = Math.floor(Math.random() * 256);
-  return out;
+    return out;
+  }
+  throw new Error('secure random source unavailable');
 }
 
 function vmRandomHex(byteLength) {
@@ -2064,6 +2412,13 @@ function vmRandomHex(byteLength) {
 }
 
 function vmRandomUUID() {
+  const provider = getNodeCrypto();
+  if (!provider) throw new Error('secure random source unavailable');
+  if (typeof provider.randomUUID === 'function') {
+    const id = provider.randomUUID();
+    if (typeof id !== 'string' || !id) throw new Error('secure random source returned invalid uuid');
+    return id;
+  }
   const bytes = vmCryptoRandomBytes(16);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -2217,6 +2572,27 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
         return '{"ok":false}';
       }
     },
+    urlSet(href, prop, value) {
+      try {
+        const HostURL = typeof globalThis !== 'undefined' ? globalThis.URL : null;
+        if (typeof HostURL !== 'function') return '{"ok":false}';
+        const parsed = new HostURL(String(href));
+        const name = String(prop);
+        if (name !== 'protocol' && name !== 'username' && name !== 'password' && name !== 'host'
+          && name !== 'hostname' && name !== 'port' && name !== 'pathname' && name !== 'search' && name !== 'hash') {
+          return '{"ok":false}';
+        }
+        parsed[name] = String(value);
+        return safeJsonStringify({
+          ok: true, href: parsed.href, origin: parsed.origin, protocol: parsed.protocol,
+          username: parsed.username, password: parsed.password, host: parsed.host,
+          hostname: parsed.hostname, port: parsed.port, pathname: parsed.pathname,
+          search: parsed.search, hash: parsed.hash,
+        }, '{"ok":false}');
+      } catch (_) {
+        return '{"ok":false}';
+      }
+    },
     performanceNow() {
       try {
         const perf = typeof globalThis !== 'undefined' ? globalThis.performance : null;
@@ -2233,9 +2609,16 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
     abortRequest(id, reason) {
       const controller = vmRequestAborters.get(String(id));
       if (!controller) return undefined;
-      const err = new Error(typeof reason === 'string' && reason ? reason : 'The operation was aborted');
-      err.name = 'AbortError';
-      err.code = 'ABORT_ERR';
+      let info = null;
+      if (typeof reason === 'string' && reason.charAt(0) === '{') {
+        try { info = JSON.parse(reason); } catch (_) { info = null; }
+      }
+      const message = info && info.message !== undefined && info.message !== null && String(info.message) !== ''
+        ? String(info.message)
+        : (typeof reason === 'string' && reason && !info ? reason : 'The operation was aborted');
+      const err = new Error(message);
+      err.name = info && info.name && String(info.name) !== 'Error' ? String(info.name) : 'AbortError';
+      err.code = info && info.code ? String(info.code) : 'ABORT_ERR';
       try { controller.abort(err); } catch (_) {
         try { controller.abort(); } catch (__) { /* ignore */ }
       }

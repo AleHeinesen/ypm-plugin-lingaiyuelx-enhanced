@@ -2864,6 +2864,29 @@ export function createBackendManager({ files = () => null, store = null, now = (
     pumpBackend(b);
   }
 
+  function cancelQueuedRequest(plan) {
+    if (!plan || plan.action !== 'run' || plan.started) return false;
+    const b = plan.runtime;
+    if (!b || !Array.isArray(b.queue)) return false;
+    const idx = b.queue.findIndex((item) => item && item.plan === plan);
+    if (idx < 0) return false;
+    b.queue.splice(idx, 1);
+    if (plan.disabledProbe) b.disabledProbeInFlight = false;
+    if (plan.isProbe) b.halfOpenInFlight = false;
+    if (plan.routeCell && plan.record && plan.record.autoSkipProbe) plan.routeCell.autoSkipProbeActive = false;
+    if (plan.record) {
+      const rec = plan.record;
+      rec.finished = true;
+      rec.finishedAt = now();
+      rec.canceled = true;
+      rec.realFail = false;
+      rec.timeout = false;
+      rec.status = 0;
+      rec.error = 'request aborted';
+    }
+    return true;
+  }
+
   function finishHttp(plan, outcome = {}) {
     if (!plan || plan.action !== 'run') return;
     const b = plan.runtime;
@@ -3080,6 +3103,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     summarizeTrace,
     beginRequest,
     scheduleRequest,
+    cancelQueuedRequest,
     finishHttp,
     // 辅助（测试/调试）
     version: BACKENDS_VERSION,
