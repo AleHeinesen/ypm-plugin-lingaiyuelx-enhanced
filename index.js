@@ -18,7 +18,7 @@ import { rankOfficialSearchResult } from './shared/official-match.js';
 import { fallbackEnabled } from './shared/policy.js';
 import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
-  showLiveNotice, consumeNoticeStart, sameNoticeTrack, setNoticeStartHandler,
+  showLiveNotice, consumeNoticeStart, sameNoticeTrack, setNoticeStartHandler, clearNoticeCache,
 } from './shared/notice.js';
 import { buildTerminalLogCommand } from './shared/terminal-command.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
@@ -1747,6 +1747,17 @@ export function streamRetryableError(err, id) {
 
 function sleepStreamRetry(ms) {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+export async function clearCache() {
+  recentStreamResults.clear();
+  luoxue.clearRuntimeRouteCache();
+  clearNoticeCache();
+  if (typeof netease.clearLikedCache === 'function') netease.clearLikedCache();
+  if (typeof host !== 'undefined' && host && host.cache && typeof host.cache.clear === 'function') {
+    try { host.cache.clear(); } catch (_) { /* 忽略 */ }
+  }
+  return { cleared: true };
 }
 
 export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {

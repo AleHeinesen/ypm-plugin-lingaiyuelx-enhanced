@@ -1072,8 +1072,7 @@ async function manipulatePlaylist(op, value, trackIds) {
     if (!sameSession()) fail("signIn", "网易云账号已切换，请重新操作");
     // 红心歌单也可能被增删，清掉喜欢缓存让宿主下次刷新拿到最新顺序。
     likedRevision++;
-    store.remove("likedIds");
-    store.remove("likedAt");
+    likedCacheRemove("likedIds", "likedAt");
     likedCache = null;
     // 增删改变了远端曲目顺序/集合，按当前会话的 orderKey 失效顺序基线，
     // 队列中后续的 move 会重新拉 detail 并以实时顺序为准，不会误判「顺序已变化」。
@@ -1166,7 +1165,7 @@ export async function playlists() {
       const mapped = model.playlist(item, user.id);
       if (mapped.fixed && mapped.id && sessionKey(currentId()) === key) {
         likedPlaylistCache = { key, id: mapped.id };
-        store.set("likedListId", mapped.id);
+        likedCacheSet("likedListId", mapped.id);
       }
       result.push(mapped);
     }
@@ -1175,11 +1174,92 @@ export async function playlists() {
   fail("unsupported", "账号歌单数量超过插件当前支持范围");
 }
 
+const NETEASE_LIKED_CACHE_FILE = "netease-liked.json";
+const NETEASE_LIKED_KEYS = ["likedIds", "likedAt", "likedListId"];
+
+function neteaseHostCache() {
+  return typeof host !== "undefined" && host && host.cache &&
+    typeof host.cache.readText === "function" && typeof host.cache.write === "function"
+    ? host.cache : null;
+}
+
+function readNeteaseLikedBag() {
+  const cache = neteaseHostCache();
+  if (!cache) return null;
+  let bag = {};
+  try {
+    const raw = cache.readText(NETEASE_LIKED_CACHE_FILE);
+    if (raw && raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) bag = parsed;
+    }
+  } catch (_) { /* 忽略损坏缓存 */ }
+  let migrated = false;
+  for (const key of NETEASE_LIKED_KEYS) {
+    const legacy = store.get(key);
+    if (legacy !== undefined && legacy !== null) {
+      if (!(key in bag)) bag[key] = legacy;
+      store.remove(key);
+      migrated = true;
+    }
+  }
+  if (migrated) {
+    try { cache.write(NETEASE_LIKED_CACHE_FILE, JSON.stringify(bag)); } catch (_) { /* 忽略 */ }
+  }
+  return bag;
+}
+
+function likedCacheGet(key) {
+  const bag = readNeteaseLikedBag();
+  if (bag) return key in bag ? bag[key] : null;
+  return store.get(key);
+}
+
+function likedCacheSet(key, value) {
+  const bag = readNeteaseLikedBag();
+  if (bag) {
+    bag[key] = value;
+    try { neteaseHostCache().write(NETEASE_LIKED_CACHE_FILE, JSON.stringify(bag)); } catch (_) { /* 忽略 */ }
+    return;
+  }
+  store.set(key, value);
+}
+
+function likedCacheRemove(...keys) {
+  const bag = readNeteaseLikedBag();
+  if (bag) {
+    let changed = false;
+    for (const key of keys) {
+      if (key in bag) {
+        delete bag[key];
+        changed = true;
+      }
+      store.remove(key);
+    }
+    if (changed) {
+      try { neteaseHostCache().write(NETEASE_LIKED_CACHE_FILE, JSON.stringify(bag)); } catch (_) { /* 忽略 */ }
+    }
+    return;
+  }
+  for (const key of keys) store.remove(key);
+}
+
+export function clearLikedCache() {
+  likedRevision++;
+  likedCache = null;
+  likedPlaylistCache = null;
+  for (const key of NETEASE_LIKED_KEYS) store.remove(key);
+  const cache = neteaseHostCache();
+  if (cache && typeof cache.remove === "function") {
+    try { cache.remove(NETEASE_LIKED_CACHE_FILE); } catch (_) { /* 忽略 */ }
+  }
+}
+
 /** 「我喜欢的音乐」歌单编号；带缓存，换账号或换会话时失效 */
 async function likedPlaylistId(user) {
   const key = sessionKey(user.id);
   if (likedPlaylistCache?.key === key) return likedPlaylistCache.id;
-  const stored = store.get("likedListId");
+  const stored = likedCacheGet("likedListId");
   if (stored) {
     if (sessionKey(currentId()) === key) likedPlaylistCache = { key, id: String(stored) };
     return String(stored);
@@ -1192,7 +1272,7 @@ async function likedPlaylistId(user) {
       const value = String(found.id);
       if (sessionKey(currentId()) === key) {
         likedPlaylistCache = { key, id: value };
-        store.set("likedListId", value);
+        likedCacheSet("likedListId", value);
       }
       return value;
     }
@@ -1244,8 +1324,8 @@ async function likedSnapshot(refresh) {
   if (sessionKey(currentId()) === key && revision === likedRevision) {
     likedCache = snapshot;
     // likedIds 的短缓存跟着排序结果走，isLiked 不用重新打接口。
-    store.set("likedIds", entries.map((x) => x.id));
-    store.set("likedAt", Date.now());
+    likedCacheSet("likedIds", entries.map((x) => x.id));
+    likedCacheSet("likedAt", Date.now());
   }
   return snapshot;
 }
@@ -1254,13 +1334,13 @@ async function likedIds() {
   const user = requireAccount();
   const key = sessionKey(user.id);
   const revision = likedRevision;
-  const cached = store.get("likedIds");
-  if (Array.isArray(cached) && Date.now() - (store.get("likedAt") || 0) < LIKED_TTL) return cached;
+  const cached = likedCacheGet("likedIds");
+  if (Array.isArray(cached) && Date.now() - (likedCacheGet("likedAt") || 0) < LIKED_TTL) return cached;
   const j = await api("/api/song/like/get", { uid: user.id });
   const ids = (j.ids || []).map(String);
   if (sessionKey(currentId()) === key && revision === likedRevision) {
-    store.set("likedIds", ids);
-    store.set("likedAt", Date.now());
+    likedCacheSet("likedIds", ids);
+    likedCacheSet("likedAt", Date.now());
   }
   return ids;
 }
@@ -1370,8 +1450,7 @@ export async function like({ id: value, on }) {
   likedRevision++;
   // 仅在会话未变时清喜欢缓存，避免切号后误删新账号 B 刚建立的缓存。
   if (sessionKey(currentId()) === key) {
-    store.remove("likedIds");
-    store.remove("likedAt");
+    likedCacheRemove("likedIds", "likedAt");
     likedCache = null;
   }
   invalidateCache("library/tracks", "library");

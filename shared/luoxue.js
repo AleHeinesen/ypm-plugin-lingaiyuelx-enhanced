@@ -79,8 +79,9 @@ const PLAYER_SOURCE_TIMEOUT = 3000;
 const PLAYER_MULTIBACKEND_TIMEOUT = 5500;
 /** 播放器运行时滑动并发池上限：空出槽位立即补位，不再被慢源卡批次 */
 const PLAYER_POOL_CONCURRENCY = 4;
-/** 运行期动态路由学习表（永久持久化在 luoxue/route-learning.json，不按时间过期，仅随用户清理缓存清空） */
-const ROUTE_LEARNING_FILE = 'luoxue/route-learning.json';
+/** 运行期动态路由学习表（永久持久化在统一缓存目录 route-learning.json，不按时间过期，仅随用户清理缓存清空） */
+const ROUTE_LEARNING_FILE = 'route-learning.json';
+const LEGACY_ROUTE_LEARNING_FILE = 'luoxue/route-learning.json';
 const LEGACY_RUNTIME_STATS_KEY = 'runtimeRouteStats';
 const TRACK_WINNER_LIMIT = 20000;
 const RUNTIME_COOLDOWN_MS = 3 * 60 * 1000;
@@ -100,16 +101,76 @@ function trackRouteKey(source, trackId, tier) {
   return `${String(source || '')}\u0000${id}\u0000${String(tier || '')}`;
 }
 
+function cacheStoreApi() {
+  if (typeof host !== 'undefined' && host && host.cache &&
+    typeof host.cache.readText === 'function' && typeof host.cache.write === 'function') {
+    return host.cache;
+  }
+  return null;
+}
+
+function readCachedText(cacheName, legacyFileName) {
+  const cache = cacheStoreApi();
+  if (cache) {
+    try {
+      const raw = cache.readText(cacheName);
+      if (raw && raw.trim()) return { raw, migratedFromLegacyFile: false };
+    } catch (_) { /* 忽略 */ }
+    if (legacyFileName) {
+      const files = filesApi();
+      if (files) {
+        try {
+          const legacyRaw = files.readText(legacyFileName);
+          if (legacyRaw && legacyRaw.trim()) return { raw: legacyRaw, migratedFromLegacyFile: true };
+        } catch (_) { /* 忽略 */ }
+      }
+    }
+    return { raw: '', migratedFromLegacyFile: false };
+  }
+  const files = filesApi();
+  if (!files) return { raw: '', migratedFromLegacyFile: false };
+  try {
+    return { raw: files.readText(legacyFileName || cacheName) || '', migratedFromLegacyFile: false };
+  } catch (_) {
+    return { raw: '', migratedFromLegacyFile: false };
+  }
+}
+
+function writeCachedText(cacheName, legacyFileName, text) {
+  const cache = cacheStoreApi();
+  if (cache) {
+    cache.write(cacheName, text);
+    return;
+  }
+  const files = filesApi();
+  if (files) files.write(legacyFileName || cacheName, text);
+}
+
+function removeCachedText(cacheName, legacyFileName) {
+  const cache = cacheStoreApi();
+  if (cache && typeof cache.remove === 'function') {
+    try { cache.remove(cacheName); } catch (_) { /* 忽略 */ }
+  }
+  const files = filesApi();
+  if (files && legacyFileName) {
+    try {
+      if (typeof files.remove === 'function') files.remove(legacyFileName);
+      else if (!cache) files.write(legacyFileName, '');
+    } catch (_) { /* 忽略 */ }
+  }
+}
+
 function hydrateRuntimeRouteStats(now = Date.now()) {
   if (runtimeStatsLoaded) return;
   runtimeStatsLoaded = true;
   let parsed = null;
   let migratedLegacy = false;
+  let migratedLegacyFile = false;
   try {
-    const files = filesApi();
-    const raw = files ? files.readText(ROUTE_LEARNING_FILE) : '';
+    const { raw, migratedFromLegacyFile } = readCachedText(ROUTE_LEARNING_FILE, LEGACY_ROUTE_LEARNING_FILE);
     if (raw && raw.trim()) {
       parsed = JSON.parse(raw);
+      migratedLegacyFile = migratedFromLegacyFile;
     }
   } catch (_) { /* 缓存损坏时按空表处理 */ }
   if (!parsed || typeof parsed !== 'object') {
@@ -153,9 +214,17 @@ function hydrateRuntimeRouteStats(now = Date.now()) {
       elapsedMs: Math.max(1, Number(value.elapsedMs) || 1),
     });
   }
-  if (migratedLegacy) {
+  if (migratedLegacy || migratedLegacyFile) {
     persistRuntimeRouteStats(now);
-    try { store.remove(LEGACY_RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+    if (migratedLegacy) {
+      try { store.remove(LEGACY_RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+    }
+    if (migratedLegacyFile) {
+      try {
+        const files = filesApi();
+        if (files && typeof files.remove === 'function') files.remove(LEGACY_ROUTE_LEARNING_FILE);
+      } catch (_) { /* 忽略 */ }
+    }
   }
 }
 
@@ -179,9 +248,8 @@ function persistRuntimeRouteStats(now = Date.now()) {
     const tracksOut = {};
     for (const [key, value] of trackRouteWinners.entries()) tracksOut[key] = value;
     const payload = JSON.stringify({ version: 1, sources: sourcesOut, tracks: tracksOut });
-    const files = filesApi();
-    if (files) {
-      files.write(ROUTE_LEARNING_FILE, payload);
+    if (cacheStoreApi() || filesApi()) {
+      writeCachedText(ROUTE_LEARNING_FILE, LEGACY_ROUTE_LEARNING_FILE, payload);
     } else {
       store.set(LEGACY_RUNTIME_STATS_KEY, sourcesOut);
     }
@@ -192,13 +260,7 @@ export function clearRuntimeRouteCache() {
   runtimeRouteStats.clear();
   trackRouteWinners.clear();
   runtimeStatsLoaded = true;
-  try {
-    const files = filesApi();
-    if (files) {
-      if (typeof files.remove === 'function') files.remove(ROUTE_LEARNING_FILE);
-      else files.write(ROUTE_LEARNING_FILE, '');
-    }
-  } catch (_) { /* 忽略 */ }
+  removeCachedText(ROUTE_LEARNING_FILE, LEGACY_ROUTE_LEARNING_FILE);
   try { store.remove(LEGACY_RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
 }
 
@@ -401,8 +463,10 @@ const loaded = new Map();
 const store = scoped('luoxue');
 const backendManager = createBackendManager({ files: filesApi, store });
 const STORE_FILE = 'luoxue/scripts.json';
-const HEALTH_FILE = 'luoxue/health.json';
-const AUTO_STATE_FILE = 'luoxue/auto-maintenance.json';
+const HEALTH_FILE = 'health.json';
+const LEGACY_HEALTH_FILE = 'luoxue/health.json';
+const AUTO_STATE_FILE = 'auto-maintenance.json';
+const LEGACY_AUTO_STATE_FILE = 'luoxue/auto-maintenance.json';
 const AUTO_SYNC_TTL_MS = 6 * 60 * 60 * 1000;
 const AUTO_CHECK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const AUTO_SLICE_MS = 6000;
@@ -4811,13 +4875,22 @@ export async function notifyFinalFailure(notice, reason) {
 }
 
 function readHealth() {
-  const files = filesApi();
-  if (!files) return null;
+  if (!cacheStoreApi() && !filesApi()) return null;
   try {
-    const raw = files.readText(HEALTH_FILE);
+    const { raw, migratedFromLegacyFile } = readCachedText(HEALTH_FILE, LEGACY_HEALTH_FILE);
     if (!raw || !raw.trim()) return null;
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    if (parsed && typeof parsed === 'object') {
+      if (migratedFromLegacyFile) {
+        try {
+          writeCachedText(HEALTH_FILE, LEGACY_HEALTH_FILE, raw);
+          const files = filesApi();
+          if (files && typeof files.remove === 'function') files.remove(LEGACY_HEALTH_FILE);
+        } catch (_) { /* 忽略 */ }
+      }
+      return parsed;
+    }
+    return null;
   } catch (e) {
     console.warn('[luoxue] health.json 解析失败: ' + (e && e.message ? e.message : e));
     return null;
@@ -4958,7 +5031,7 @@ function applyHealthCell(entry, platform, quality, cell) {
       sources: records,
     };
     next.routeTable = buildRouteTableLocal(records);
-    files.write(HEALTH_FILE, JSON.stringify(next));
+    writeCachedText(HEALTH_FILE, LEGACY_HEALTH_FILE, JSON.stringify(next));
   } catch (e) {
     console.warn('[luoxue][auto] 写入健康记录失败: ' + cleanErrorText(e));
   }
@@ -6329,12 +6402,18 @@ function sleepMs(ms) {
 
 function readAutoState() {
   const files = filesApi();
-  if (!files) return null;
+  if (!cacheStoreApi() && !files) return null;
   try {
-    const raw = files.readText(AUTO_STATE_FILE);
+    const { raw, migratedFromLegacyFile } = readCachedText(AUTO_STATE_FILE, LEGACY_AUTO_STATE_FILE);
     if (raw && raw.trim()) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
+        if (migratedFromLegacyFile) {
+          try {
+            writeCachedText(AUTO_STATE_FILE, LEGACY_AUTO_STATE_FILE, raw);
+            if (files && typeof files.remove === 'function') files.remove(LEGACY_AUTO_STATE_FILE);
+          } catch (_) { /* 忽略 */ }
+        }
         return {
           version: 1,
           baselineAt: Number(parsed.baselineAt) || 0,
@@ -6347,7 +6426,7 @@ function readAutoState() {
   } catch (_) { /* 状态损坏时按缺失处理 */ }
   let baselineAt = 0;
   try {
-    const sub = JSON.parse(files.readText('luoxue/subscription.json') || 'null');
+    const sub = files ? JSON.parse(files.readText('luoxue/subscription.json') || 'null') : null;
     baselineAt = Number(sub && sub.lastSyncAt) || 0;
   } catch (_) { /* 无订阅记录则首次全量拉取 */ }
   return { version: 1, baselineAt, syncAttemptAt: {}, bootstrap: null, bootstrapRetryAt: 0 };
@@ -6355,8 +6434,7 @@ function readAutoState() {
 
 function writeAutoState(state) {
   try {
-    const files = filesApi();
-    if (files) files.write(AUTO_STATE_FILE, JSON.stringify(state));
+    if (cacheStoreApi() || filesApi()) writeCachedText(AUTO_STATE_FILE, LEGACY_AUTO_STATE_FILE, JSON.stringify(state));
   } catch (_) { /* 状态写入失败不影响维护本身 */ }
 }
 

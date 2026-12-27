@@ -54,8 +54,10 @@ function shQuote(value) {
 }
 
 function logPaths(api, platform) {
+  const cacheDir = trimEnd(api?.cacheDir);
   const dataDir = trimEnd(api?.dataDir);
-  const diag = dataDir ? joinPath(platform, dataDir, 'files', 'logs', 'diagnostics.log') : '';
+  const base = cacheDir || (dataDir ? joinPath(platform, dataDir, 'cache') : '');
+  const diag = base ? joinPath(platform, base, 'logs', 'diagnostics.log') : '';
   return { diag };
 }
 

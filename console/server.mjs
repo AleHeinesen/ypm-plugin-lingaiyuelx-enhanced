@@ -4,7 +4,7 @@
 // 为什么需要它：YesPlayMusic 宿主只有一个账号槽位，两个音源的登录无法在应用内切换。
 // 插件能访问 127.0.0.1（已实测），所以把账号管理搬到本地网页，直接读写插件的 storage.json。
 import http from 'node:http';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
@@ -99,7 +99,9 @@ function ensurePluginTmpDir() {
   return PLUGIN_TMP_DIR;
 }
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
-const DIAG_LOG_FILE = path.join(DATA_DIR, 'files', 'logs', 'diagnostics.log');
+const CACHE_DIR = path.join(DATA_DIR, 'cache');
+const CACHE_LOGS_DIR = path.join(CACHE_DIR, 'logs');
+const DIAG_LOG_FILE = path.join(CACHE_LOGS_DIR, 'diagnostics.log');
 
 // 由插件启动时传入 --parent <pid>：父进程没了就自己退出，
 // 避免宿主异常结束留下孤儿进程占着端口。
@@ -129,13 +131,73 @@ const evaluationTracks = new Map();
 const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
 const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
-const PROBE_FILE = process.env.YPM_PROBE_LOG || path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
-// 先脱敏消息体，再加时间戳写入探针日志；并镜像 console.log/warn/error。
-const { log } = createProbeLogger(PROBE_FILE);
+const PROBE_FILE = path.join(CACHE_LOGS_DIR, 'probe.log');
+function localDayStamp(d = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+function pruneOldProbeLogs(retentionDays = 3) {
+  if (!existsSync(CACHE_LOGS_DIR)) return;
+  const now = new Date();
+  const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - retentionDays).getTime();
+  try {
+    for (const name of readdirSync(CACHE_LOGS_DIR)) {
+      const m = /^probe-(\d{4})-(\d{2})-(\d{2})\.log$/.exec(name);
+      if (!m) continue;
+      const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+      if (ts < cutoff) {
+        try { unlinkSync(path.join(CACHE_LOGS_DIR, name)); } catch { /* 忽略 */ }
+      }
+    }
+  } catch { /* 忽略 */ }
+}
+function appendProbeLine(line) {
+  try {
+    mkdirSync(CACHE_LOGS_DIR, { recursive: true });
+    const today = localDayStamp();
+    if (existsSync(PROBE_FILE)) {
+      const st = statSync(PROBE_FILE);
+      if (st.size > 0) {
+        const modDay = localDayStamp(st.mtime);
+        if (modDay !== today) {
+          const archive = path.join(CACHE_LOGS_DIR, `probe-${modDay}.log`);
+          if (existsSync(archive)) {
+            appendFileSync(archive, readFileSync(PROBE_FILE));
+            unlinkSync(PROBE_FILE);
+          } else {
+            renameSync(PROBE_FILE, archive);
+          }
+          pruneOldProbeLogs(3);
+        }
+      }
+    }
+    appendFileSync(PROBE_FILE, line + '\n', 'utf8');
+  } catch { /* 落盘失败不影响主流程 */ }
+}
+// Clean up legacy /tmp/ypm-probe.log once now that probe logs live under plugin-data/<id>/cache/logs/.
+try {
+  const legacyProbe = path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
+  if (existsSync(legacyProbe)) unlinkSync(legacyProbe);
+} catch { /* 忽略 */ }
+pruneOldProbeLogs(3);
+const log = (msg) => {
+  const line = new Date().toISOString().slice(11, 19) + ' ' + msg;
+  console.log(line);
+  appendProbeLine(line);
+};
 // 第三方洛雪脚本偶尔会抛出没人接管的异步拒绝；控制台不能因此退出
 process.on('unhandledRejection', (reason) => {
   log('捕获未处理的异步错误（已忽略）: ' + (reason && reason.message ? reason.message : String(reason)));
 });
+// 插件里的 console.log 走的是本进程 stdout，重定向到文件时可能被缓冲；
+// 这里同步镜像一份到独立文件，扫码探针才不会丢。
+for (const level of ['log', 'warn', 'error']) {
+  const original = console[level].bind(console);
+  console[level] = (...args) => {
+    original(...args);
+    appendProbeLine(new Date().toISOString().slice(11, 19) + ' [' + level + '] ' + args.map(String).join(' '));
+  };
+}
 
 function readPluginSettingDefaults() {
   try {
@@ -241,6 +303,7 @@ const pluginApi = () => import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).
 const sourceManager = createSourceManager({
   getApi: pluginApi,
   files: hostBridge.files,
+  cache: hostBridge.cache,
   log,
   getSettings: readSettings,
 });

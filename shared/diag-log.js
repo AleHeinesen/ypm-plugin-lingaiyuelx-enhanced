@@ -1,13 +1,21 @@
-// 将插件运行期 console 输出同步写入 files/logs/diagnostics.log，
-// 供控制台查看；宿主自带的诊断日志只在宿主内存，插件无法直接读取。
+// 将插件运行期 console 输出同步写入统一缓存目录 cache/logs/diagnostics.log，
+// 遵循按日归档、保留 3 天、无单次上限并计入缓存总上限的统一规则。
 import { unmaskText } from './unmask.js';
 import { getHost } from './host-context.js';
 
-const LOG_FILE = 'logs/diagnostics.log';
-const MAX_CHARS = 256 * 1024;
+const LOG_NAME = 'diagnostics';
+const LEGACY_LOG_FILE = 'logs/diagnostics.log';
+const FALLBACK_MAX_CHARS = 256 * 1024;
 const MAX_MESSAGE = 16 * 1024;
 const FLUSH_DELAY_MS = 250;
-const live = { pending: '', timer: null };
+const live = { pending: '', timer: null, cleanedLegacy: false };
+
+function cacheLogApi() {
+  const hostApi = getHost();
+  return hostApi && hostApi.cache && typeof hostApi.cache.appendLog === 'function'
+    ? hostApi.cache
+    : null;
+}
 
 function isConsoleRuntime() {
   const hostApi = getHost();
@@ -51,23 +59,34 @@ function formatArg(value) {
 
 function flush(force = false) {
   if (!force && !live.pending) return;
-  const files = filesApi();
-  if (!files) {
-    live.pending = '';
-    return;
-  }
   const chunk = live.pending;
   live.pending = '';
   if (!chunk) return;
+  const cacheLog = cacheLogApi();
+  if (cacheLog) {
+    if (!live.cleanedLegacy) {
+      live.cleanedLegacy = true;
+      try {
+        const files = filesApi();
+        if (files && typeof files.remove === 'function') files.remove(LEGACY_LOG_FILE);
+      } catch (_) { /* 忽略旧日志清理失败 */ }
+    }
+    try {
+      cacheLog.appendLog(LOG_NAME, chunk);
+    } catch (_) { /* 日志落盘失败不影响插件 */ }
+    return;
+  }
+  const files = filesApi();
+  if (!files) return;
   try {
-    const previous = files.readText(LOG_FILE) || '';
+    const previous = files.readText(LEGACY_LOG_FILE) || '';
     let next = previous + chunk;
-    if (next.length > MAX_CHARS) {
-      next = next.slice(next.length - MAX_CHARS);
+    if (next.length > FALLBACK_MAX_CHARS) {
+      next = next.slice(next.length - FALLBACK_MAX_CHARS);
       const firstBreak = next.indexOf('\n');
       if (firstBreak >= 0 && firstBreak < 240) next = next.slice(firstBreak + 1);
     }
-    files.write(LOG_FILE, next);
+    files.write(LEGACY_LOG_FILE, next);
   } catch (_) { /* 日志落盘失败不影响插件 */ }
 }
 
