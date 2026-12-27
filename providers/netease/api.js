@@ -842,11 +842,89 @@ export async function isLiked({ ids = [] }) {
   return Object.fromEntries(ids.map((x) => [x, set.has(String(x))]));
 }
 
+const CLOUD_LIKE_CONFIRM_DELAY_MS = 1200;
+
+function assertSameSession(key) {
+  if (sessionKey(currentId()) !== key) fail("signIn", "网易云账号已切换，请重新操作");
+}
+
+async function isOwnCloudTrack(songId, key) {
+  assertSameSession(key);
+  const j = await api("/api/v1/cloud/get/byids", { songIds: [songId] });
+  assertSameSession(key);
+  return Array.isArray(j?.data) && j.data.some((x) => String(x?.songId) === String(songId));
+}
+
+// 严格校验目标确实是当前账号的「我喜欢的音乐」歌单且 trackIds 完整，返回是否已含目标曲目。
+async function likedPlaylistHasTrack(playlistId, trackId, userId, key) {
+  assertSameSession(key);
+  const j = await api("/api/v6/playlist/detail", { id: id(playlistId), n: 0, s: 0 });
+  assertSameSession(key);
+  const p = j?.playlist;
+  const uid = String(userId);
+  const creatorId = p?.creator?.userId != null ? String(p.creator.userId) : "";
+  const ownerId = p?.userId != null ? String(p.userId) : "";
+  const complete = Array.isArray(p?.trackIds)
+    && (p.trackCount == null || Number(p.trackCount) <= p.trackIds.length);
+  if (!p || String(p.id) !== String(playlistId) || Number(p.specialType) !== 5
+      || (!creatorId && !ownerId) || (creatorId && creatorId !== uid) || (ownerId && ownerId !== uid)
+      || !complete) {
+    fail("failed", "网易云返回了无法识别的响应，请稍后重试");
+  }
+  return p.trackIds.some((row) => String(row?.id) === String(trackId));
+}
+
+// 云盘上传曲会被 /api/radio/like 以业务 400 拒绝，只能在确认曲目归属后写本人的喜欢歌单。
+// 返回 true 表示已成功发出歌单写入并完成缓存失效；false 表示曲目原本已在目标态。
+async function cloudLikeFallback({ user, key, trackId, on, original }) {
+  if (!(await isOwnCloudTrack(trackId, key))) throw original;
+  const playlistId = await likedPlaylistId(user);
+  assertSameSession(key);
+  if (!playlistId) throw original;
+  const pid = id(playlistId);
+  const orderKey = `${key}:${pid}`;
+  // 与歌单增删/拖拽共用同一 orderKey 队列，避免单曲写入与全量排序交错覆盖远端曲目表。
+  return serializeMove(orderKey, async () => {
+    assertSameSession(key);
+    if (await likedPlaylistHasTrack(pid, trackId, user.id, key) === on) return false;
+    assertSameSession(key);
+    await api("/api/playlist/manipulate/tracks", {
+      op: on ? "add" : "del", pid, trackIds: JSON.stringify([id(trackId)]), imme: "true",
+    });
+    // 写入请求已带旧账号身份发出、无法撤回；切号时停止写缓存并报错，避免污染新账号状态。
+    assertSameSession(key);
+    // 写入请求一旦成功，远端可能已经生效：即使后续回读确认失败/异常，也要立即让
+    // 喜欢缓存、顺序基线、歌单缓存与宿主缓存失效，避免用户刷新后仍看到旧状态。
+    likedRevision++;
+    store.remove("likedIds");
+    store.remove("likedAt");
+    likedCache = null;
+    playlistOrders.delete(orderKey);
+    invalidateCache("library/tracks", "library", `playlist/${pid}`, "library/playlists");
+    if (await likedPlaylistHasTrack(pid, trackId, user.id, key) === on) return true;
+    // 短时间内等待最终一致后只回读确认，不重复写。
+    await sleep(CLOUD_LIKE_CONFIRM_DELAY_MS);
+    if (await likedPlaylistHasTrack(pid, trackId, user.id, key) !== on) {
+      fail("failed", "未能确认歌单更新，请刷新后查看");
+    }
+    return true;
+  });
+}
+
 export async function like({ id: value, on }) {
   if (isPodcastTrack(value) || isPodcastPlaylist(value)) fail("unsupported", "播客暂不支持此操作");
-  requireAccount();
-  const key = sessionKey(currentId());
-  await api("/api/radio/like", { alg: "itembased", trackId: id(value), like: Boolean(on), time: "3" });
+  const user = requireAccount();
+  const trackId = id(value);
+  const key = sessionKey(user.id);
+  let wrotePlaylist = false;
+  try {
+    await api("/api/radio/like", { alg: "itembased", trackId, like: Boolean(on), time: "3" });
+  } catch (e) {
+    if (e?.upstreamCode !== 400) throw e;
+    wrotePlaylist = await cloudLikeFallback({ user, key, trackId, on: Boolean(on), original: e });
+  }
+  // 回退写入成功时已在写入后立即失效喜欢/歌单/宿主缓存，这里只处理普通红心成功路径。
+  if (wrotePlaylist) return;
   // 递增代次，使在途的 likedSnapshot 结果失效，不会写回旧快照。
   likedRevision++;
   // 仅在会话未变时清喜欢缓存，避免切号后误删新账号 B 刚建立的缓存。

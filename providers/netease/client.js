@@ -11,8 +11,8 @@ const ORIGIN = "https://interfacepc.music.163.com";
 const KEY = "e82ckenh8dichen8";
 const SEPARATOR = "-36cd479b6b5-";
 
-export function fail(code, message, retryable = false) {
-  throw Object.assign(new Error(t(message)), { code, retryable });
+export function fail(code, message, retryable = false, upstreamCode = undefined) {
+  throw Object.assign(new Error(t(message)), { code, retryable, upstreamCode });
 }
 
 export function id(value) {
@@ -123,7 +123,7 @@ export async function api(path, data = {}, options = {}) {
   if (!options.raw && code !== 200) {
     if ([301, 302, 401].includes(code)) fail("signIn", "网易云登录已失效，请重新登录");
     if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请先在网易云官方客户端完成验证，再稍后扫码重试");
-    fail("failed", t("网易云请求失败（{code}）：{message}", { code, message: String(result.message || result.msg || t("请稍后重试")).slice(0, 180) }));
+    fail("failed", t("网易云请求失败（{code}）：{message}", { code, message: String(result.message || result.msg || t("请稍后重试")).slice(0, 180) }), false, code);
   }
   const cookies = { ...jar };
   for (const line of response.headers.getSetCookie()) {
