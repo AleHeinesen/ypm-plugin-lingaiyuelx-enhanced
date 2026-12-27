@@ -6,6 +6,7 @@ import { cappedTimeoutMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
 import * as accounts from '../../shared/accounts.js';
+import { getHost } from '../../shared/host-context.js';
 const store = scoped('netease');
 const ORIGIN = "https://interfacepc.music.163.com";
 const KEY = "e82ckenh8dichen8";
@@ -83,7 +84,7 @@ export async function api(path, data = {}, options = {}) {
   const epoch = credGet('p:netease:sessionEpoch') || 0;
   let deviceId = store.get("deviceId");
   if (!deviceId) {
-    deviceId = host.crypto.md5(`${Date.now()}:${Math.random()}`);
+    deviceId = getHost().crypto.md5(`${Date.now()}:${Math.random()}`);
     store.set("deviceId", deviceId);
   }
   const header = {
@@ -95,8 +96,8 @@ export async function api(path, data = {}, options = {}) {
     ...jar,
   };
   const text = JSON.stringify({ ...data, header, e_r: false });
-  const digest = host.crypto.md5(`nobody${path}use${text}md5forencrypt`);
-  const params = host.crypto.aesEcbEncrypt(KEY, `${path}${SEPARATOR}${text}${SEPARATOR}${digest}`);
+  const digest = getHost().crypto.md5(`nobody${path}use${text}md5forencrypt`);
+  const params = getHost().crypto.aesEcbEncrypt(KEY, `${path}${SEPARATOR}${text}${SEPARATOR}${digest}`);
   let response;
   try {
     response = await fetch(ORIGIN + path.replace(/^\/api\//, "/eapi/"), {
@@ -148,7 +149,7 @@ export async function report(logs) {
   const jar = session();
   if (!jar.MUSIC_U || !Array.isArray(logs) || !logs.length) return false;
   // 播放器运行时走系统代理时 clientlog 经常静默连不上，优先经本地控制台直连上报。
-  if (typeof host !== "undefined" && host && host.__console !== true && isConsoleAlive()) {
+  if (typeof getHost() !== "undefined" && getHost() && getHost().__console !== true && isConsoleAlive()) {
     try {
       const bridge = await fetch("http://127.0.0.1:47800/api/netease/report", {
         method: "POST",
@@ -167,7 +168,7 @@ export async function report(logs) {
   }
   let deviceId = store.get("deviceId");
   if (!deviceId) {
-    deviceId = host.crypto.md5(`${Date.now()}:${Math.random()}`);
+    deviceId = getHost().crypto.md5(`${Date.now()}:${Math.random()}`);
     store.set("deviceId", deviceId);
   }
   const header = {
@@ -177,8 +178,8 @@ export async function report(logs) {
     requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`, ...jar,
   };
   const text = JSON.stringify({ logs: JSON.stringify(logs), e_r: false, header });
-  const digest = host.crypto.md5(`nobody${CLIENT_LOG_PATH}use${text}md5forencrypt`);
-  const params = host.crypto.aesEcbEncrypt(KEY, `${CLIENT_LOG_PATH}${SEPARATOR}${text}${SEPARATOR}${digest}`);
+  const digest = getHost().crypto.md5(`nobody${CLIENT_LOG_PATH}use${text}md5forencrypt`);
+  const params = getHost().crypto.aesEcbEncrypt(KEY, `${CLIENT_LOG_PATH}${SEPARATOR}${text}${SEPARATOR}${digest}`);
   try {
     const response = await fetch(CLIENT_LOG_ORIGIN + CLIENT_LOG_PATH.replace(/^\/api\//, "/eapi/"), {
       method: "POST",

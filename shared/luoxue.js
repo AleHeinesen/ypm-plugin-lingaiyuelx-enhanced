@@ -31,6 +31,7 @@ import {
 
 import { getAsyncLocalStorage, setAsyncLocalStorageForTest } from './async-context.js';
 import { getVmModule, ensureNodeVm, getNodeCrypto, ensureNodeCrypto, setNodeCryptoForTest } from './realm-context.js';
+import { getHost, captureHostForIsolation } from './host-context.js';
 
 // Node 环境动态取得独立 realm（node:vm）；QuickJS 等无 node:vm 宿主保持 null，走 fail-closed 隔离。
 await ensureNodeVm();
@@ -180,7 +181,8 @@ let lazyItems = [];
 let lazyPending = [];
 
 function filesApi() {
-  return typeof host !== 'undefined' && host.files &&
+  const host = getHost();
+  return host && host.files &&
     typeof host.files.readText === 'function' && typeof host.files.write === 'function'
     ? host.files : null;
 }
@@ -190,7 +192,8 @@ function normalizeScriptName(value) {
 }
 
 function isConsoleRuntime() {
-  return typeof host !== 'undefined' && Boolean(host) && host.__console === true;
+  const host = getHost();
+  return Boolean(host) && host.__console === true;
 }
 
 function firstPositiveDuration(...values) {
@@ -315,7 +318,8 @@ export function cleanSourceMode(value) {
 export function readSourceSelection() {
   let mode = '';
   let name = '';
-  if (typeof host !== 'undefined' && host && typeof host.setting === 'function') {
+  const host = getHost();
+  if (host && typeof host.setting === 'function') {
     try { mode = host.setting('sourceMode'); } catch (_) { mode = ''; }
     try { name = String(host.setting('sourceName') || '').trim(); } catch (_) { name = ''; }
   }
@@ -967,7 +971,8 @@ function createHost(name, sandbox, sourceText, options = {}) {
   };
   const invocationState = { active: null };
   const handlers = {};
-  const hostCrypto = typeof host !== 'undefined' && host.crypto ? host.crypto : null;
+  const currentHost = getHost();
+  const hostCrypto = currentHost && currentHost.crypto ? currentHost.crypto : null;
   const scriptInfo = parseScriptInfo(sourceText, name);
   return {
     EVENT_NAMES: {
@@ -2506,9 +2511,10 @@ function vmRandomUUID() {
   return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
 }
 
-function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState) {
+function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState, options = {}) {
+  const probe = Boolean(options && options.probe === true);
   const sandboxHost = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandboxHost, fullText, { trackBackends: true });
+  const lx = createHost(key, sandboxHost, fullText, { trackBackends: !probe });
   const timerRuntime = createScriptTimerRuntime(sandboxHost);
   const vmRequestAborters = new Map();
   if (typeof lx.__setRequestAuthorizer === 'function') {
@@ -2530,7 +2536,8 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
   const hostTimers = new Map();
   let hostTimerSeq = 0;
   const syncVmObservations = () => {
-    if (!vmLifecycle || typeof vmLifecycle.snapshot !== 'function') return;
+    // 动态探测只验证脚本能否初始化/注册，不得把脚本写入的宿主观察全局落回真实 global。
+    if (probe || !vmLifecycle || typeof vmLifecycle.snapshot !== 'function') return;
     let data;
     try {
       const raw = vmLifecycle.snapshot();
@@ -2573,7 +2580,7 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
     }
   };
   const seedVmFromHost = () => {
-    if (!vmLifecycle || typeof vmLifecycle.seed !== 'function') return;
+    if (probe || !vmLifecycle || typeof vmLifecycle.seed !== 'function') return;
     if (typeof lx.__isGenerationRetired === 'function' && lx.__isGenerationRetired()) return;
     const json = hostObservationSeedJson();
     if (json && json !== '{}') {
@@ -2801,7 +2808,7 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
     delete sandbox[VM_BRIDGE_KEY];
     const script = new vm.Script(executionText, { filename: 'lx-source-' + key + '.js' });
     // 初始化前把宿主观察值（测试 __ 前缀纯数据）注入，初始化后同步观察值。
-    if (vmLifecycle && typeof vmLifecycle.seed === 'function') {
+    if (!probe && vmLifecycle && typeof vmLifecycle.seed === 'function') {
       const seedJson = hostObservationSeedJson();
       if (seedJson && seedJson !== '{}') {
         try { vmLifecycle.seed(seedJson); } catch (_) { /* ignore */ }
@@ -2809,7 +2816,7 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
     }
     script.runInContext(context);
     syncVmObservations();
-    if (typeof setTimeout === 'function') {
+    if (!probe && typeof setTimeout === 'function') {
       try { setTimeout(() => syncVmObservations(), 0); } catch (_) { /* ignore */ }
     }
   } catch (e) {
@@ -2825,11 +2832,44 @@ function executeScriptGenerationVm(vm, key, executionText, fullText, scriptState
   return { sandbox: sandboxHost, lx, timerRuntime, realmKind: 'vm' };
 }
 
+// 无 vm 时脚本与插件同 realm：先让插件模块锁定已捕获的 host，再移除脚本可经
+// 真实 global（构造器链/Function('return this')()）读到的宿主能力。
+const FAIL_CLOSED_STRIPPED_GLOBALS = [
+  'host', 'process', 'require', 'module', 'exports', '__dirname', '__filename',
+  'global', 'Buffer', 'setImmediate', 'clearImmediate',
+];
+
+function isolateHostGlobalsForFailClosed() {
+  captureHostForIsolation();
+  const stillReadable = [];
+  for (const name of FAIL_CLOSED_STRIPPED_GLOBALS) {
+    if (!(name in globalThis)) continue;
+    let removed = false;
+    try { removed = delete globalThis[name]; } catch (_) { removed = false; }
+    if (!removed) {
+      try { globalThis[name] = undefined; } catch (_) { /* ignore */ }
+    }
+    let value;
+    try { value = globalThis[name]; } catch (_) { value = undefined; }
+    if (value !== undefined && value !== null) stillReadable.push(name);
+  }
+  if (stillReadable.length) {
+    throw new Error('宿主能力无法从全局隔离：' + stillReadable.join(', '));
+  }
+}
+
 /** 无独立 realm（QuickJS / node:vm 不可用）fail-closed：仅原生同 realm 加载初始代，
- *  不遮蔽 Function/eval/全局，不因放弃而重建；放弃时排空旧 handler 后才允许新 job。 */
-function executeScriptGenerationFailClosed(key, executionText, fullText, scriptState) {
+ *  执行前从 globalThis 移除宿主能力（插件改走捕获引用），不因放弃而重建；
+ *  放弃时排空旧 handler 后才允许新 job。 */
+function executeScriptGenerationFailClosed(key, executionText, fullText, scriptState, options = {}) {
+  const probe = Boolean(options && options.probe === true);
+  try {
+    isolateHostGlobalsForFailClosed();
+  } catch (e) {
+    fail('failed', t('音源脚本执行失败：{msg}', { msg: e && e.message ? e.message : String(e) }));
+  }
   const sandboxHost = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandboxHost, fullText, { trackBackends: true });
+  const lx = createHost(key, sandboxHost, fullText, { trackBackends: !probe });
   const timerRuntime = createScriptTimerRuntime(sandboxHost);
   if (typeof lx.__setRequestAuthorizer === 'function') {
     lx.__setRequestAuthorizer(() => ({ source: key, abandoned: false, initializing: true }));
@@ -3038,8 +3078,9 @@ function validateRegistration(lx, inited, timerRuntime = null) {
 
 /**
  * 动态探测一份脚本能否在隔离沙箱里正常初始化并注册音源。
- * 复用 createHost / createScriptTimerRuntime / waitInited，与 loadInto + register 同标准，
- * 但不持久化、不污染 loaded / currentOrder / 缓存 / 基线；结束后恢复 globalThis.lx 并清理所有脚本定时器。
+ * 与正式执行复用同一隔离路径：有 node:vm 时走 vm.createContext 沙箱；
+ * 无 vm（QuickJS）时走已移除 host/process 等宿主全局的 fail-closed 执行；绝不退回宿主 realm new Function。
+ * 不持久化、不污染 loaded / currentOrder / 缓存 / 基线；结束后恢复 globalThis.lx 并清理所有脚本定时器。
  * @returns {Promise<{ok: true, sources: string[], inited: object}|{ok: false, reason: string}>}
  */
 export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {}) {
@@ -3047,45 +3088,30 @@ export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {})
   if (fastError) return { ok: false, reason: fastError };
   const text = String(source);
   const key = String(name || '').trim() || 'probe';
-  const sandbox = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandbox, text, { trackBackends: false });
-  const timerRuntime = createScriptTimerRuntime(sandbox);
-  const previous = globalThis.lx;
-  let executionError = null;
+  const vm = typeof getVmModule === 'function' ? getVmModule() : null;
+  const useVm = vm && typeof vm.createContext === 'function' && typeof vm.Script === 'function';
+  const scriptState = { muted: true, consoleLogs: [], infoName: key };
+  let setup = null;
   try {
-    // 与正式导入同一沙箱信任级别：初始化期同样会执行脚本里的 lx.request / lx.on 等注册逻辑
-    globalThis.lx = lx;
-    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', text)(
-      lx,
-      createScriptConsole(true),
-      timerRuntime.setTimeout,
-      timerRuntime.setInterval,
-      timerRuntime.clearTimeout,
-      timerRuntime.clearInterval,
-    );
-  } catch (e) {
-    executionError = e;
-    clearTimerRuntime(timerRuntime);
-  } finally {
-    if (previous === undefined) delete globalThis.lx; else globalThis.lx = previous;
-  }
-  if (executionError) {
-    const msg = executionError && executionError.message ? executionError.message : String(executionError);
-    return {
-      ok: false,
-      reason: executionError instanceof SyntaxError
-        ? t('脚本语法错误：{msg}', { msg })
-        : t('音源脚本执行失败：{msg}', { msg }),
-    };
-  }
-  try {
-    const inited = sandbox.inited || await waitInited(sandbox, timeoutMs);
-    const sources = validateRegistration(lx, inited, timerRuntime);
+    setup = useVm
+      ? executeScriptGenerationVm(vm, key, text, text, scriptState, { probe: true })
+      : executeScriptGenerationFailClosed(key, text, text, scriptState, { probe: true });
+    const inited = setup.sandbox.inited || await waitInited(setup.sandbox, timeoutMs);
+    const sources = validateRegistration(setup.lx, inited, setup.timerRuntime);
     return { ok: true, sources, inited };
   } catch (e) {
-    return { ok: false, reason: e && e.message ? e.message : String(e) };
+    const msg = e && e.message ? e.message : String(e);
+    return {
+      ok: false,
+      reason: /^音源脚本执行失败：|^脚本语法错误：|^音源脚本没有完成初始化|^音源脚本自报初始化失败|^音源脚本没有注册 request 回调/.test(msg)
+        ? msg
+        : t('音源脚本执行失败：{msg}', { msg }),
+    };
   } finally {
-    clearTimerRuntime(timerRuntime);
+    if (setup) {
+      try { clearTimerRuntime(setup.timerRuntime); } catch (_) { /* ignore */ }
+      try { if (setup.lx && typeof setup.lx.__retireGeneration === 'function') setup.lx.__retireGeneration(); } catch (_) { /* ignore */ }
+    }
   }
 }
 
@@ -4421,7 +4447,8 @@ function platformLabel(source) {
 function notifyFallback(message) {
   try {
     if (!noticeToastsEnabled()) return;
-    if (!host.ui || typeof host.ui.toast !== 'function') return;
+    const host = getHost();
+    if (!host || !host.ui || typeof host.ui.toast !== 'function') return;
     const text = clipToastText(message, NOTICE_LIMIT);
     if (!text) return;
     host.ui.toast(text);
@@ -4430,7 +4457,8 @@ function notifyFallback(message) {
 
 async function currentTrackId() {
   try {
-    if (typeof host === 'undefined' || !host.player || typeof host.player.current !== 'function') return null;
+    const host = getHost();
+    if (!host || !host.player || typeof host.player.current !== 'function') return null;
     const state = await host.player.current();
     const id = state && state.track && state.track.id;
     return id == null ? null : String(id);

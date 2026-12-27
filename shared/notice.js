@@ -1,4 +1,5 @@
 // 命中提示规则：官方音源与洛雪回落共用同一套弹窗、去重与补发状态。
+import { getHost } from './host-context.js';
 const DEFAULT_NOTICE_MODE = 'unique';
 
 const PENDING_TTL_MS = 15 * 60 * 1000;
@@ -25,7 +26,8 @@ function normalizeNoticeMode(value) {
 
 export function currentNoticeMode() {
   try {
-    if (typeof host !== 'undefined' && host && typeof host.setting === 'function') {
+    const host = getHost();
+    if (host && typeof host.setting === 'function') {
       return normalizeNoticeMode(host.setting('noticeMode')) || DEFAULT_NOTICE_MODE;
     }
   } catch (_) { /* 读不到设置时用默认规则 */ }
@@ -91,7 +93,8 @@ function pruneNotices(now = noticeNow()) {
 }
 
 function filesApi() {
-  return typeof host !== 'undefined' && host && host.files &&
+  const host = getHost();
+  return host && host.files &&
     typeof host.files.readText === 'function' && typeof host.files.write === 'function'
     ? host.files : null;
 }
@@ -138,7 +141,8 @@ function persistNoticeMemories() {
 
 function toastText(text) {
   try {
-    if (typeof host === 'undefined' || !host || !host.ui || typeof host.ui.toast !== 'function') return false;
+    const host = getHost();
+    if (!host || !host.ui || typeof host.ui.toast !== 'function') return false;
     host.ui.toast(text);
     return true;
   } catch (_) {
@@ -450,7 +454,8 @@ async function noticeWatchTick() {
     if (!handler || !hasNoticeWatchWork(now)) return;
     let state = null;
     try {
-      if (typeof host === 'undefined' || !host || !host.player || typeof host.player.current !== 'function') return;
+      const host = getHost();
+      if (!host || !host.player || typeof host.player.current !== 'function') return;
       state = await host.player.current();
     } catch (_) {
       return; // 读不到当前曲/权限缺失时静默，等待下一次轮询

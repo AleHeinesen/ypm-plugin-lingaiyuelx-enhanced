@@ -8,6 +8,7 @@
 // 另外 server.mjs 自己也会盯父进程，宿主被强杀时也能退出，双保险。
 
 import { setConsoleAlive } from './console-state.js';
+import { getHost } from './host-context.js';
 
 const CONSOLE_PORT = 47800;
 let consoleProc = null;
@@ -30,7 +31,8 @@ async function consoleAlive() {
 // 候选按顺序 spawn，命中即停止。若 Program Files 里是过旧（<18）或损坏的 Node，
 // 请更新/卸载该安装，或调整其权限/路径后重新加载插件，让候选能落到可用的 node。
 export function nodeCandidates() {
-  const platform = (typeof host !== "undefined" && host.platform) || "";
+  const host = getHost();
+  const platform = (host && host.platform) || "";
   if (platform === "windows") {
     return [
       "C:/Program Files/nodejs/node.exe",
@@ -56,7 +58,8 @@ export function nodeCandidates() {
 
 function notifyLaunchFailure(message) {
   try {
-    if (typeof host !== "undefined" && host.ui && typeof host.ui.toast === "function") {
+    const host = getHost();
+    if (host && host.ui && typeof host.ui.toast === "function") {
       const text = typeof host.t === "function" ? host.t(message) : message;
       host.ui.toast(String(text).slice(0, 120));
       return true;
@@ -69,8 +72,8 @@ function launch() {
   if (consoleTried) return;
   consoleTried = true;
   const failureMessage = "控制台未能启动：请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件";
-
-  if (typeof host === "undefined" || typeof host.spawn !== "function") {
+  const host = getHost();
+  if (!host || typeof host.spawn !== "function") {
     console.warn("[console] 宿主不支持 host.spawn，控制台需要手动启动");
     setConsoleAlive(false);
     notifyLaunchFailure(failureMessage);

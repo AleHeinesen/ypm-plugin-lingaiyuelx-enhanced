@@ -10,6 +10,7 @@ import { createQr, exchange as exchangeWxCode, pollStatus, STATUS as WX_STATUS }
 import { createQr as createQqQr, exchange as exchangeQqCode, pollStatus as pollQqStatus, STATUS as QQ_STATUS } from './qqlogin.js';
 import * as accounts from '../../shared/accounts.js';
 import { cleanErrorText } from '../../shared/error-text.js';
+import { getHost } from '../../shared/host-context.js';
 
 // 后台请求发现登录态失效时通知前台的记录：账号 id -> 已提示的 invalidAt。
 // 同一账号同一次失效只提示一次；重新登录/恢复后清掉，再次失效才会再提示。
@@ -30,8 +31,8 @@ function forgetQQInvalidNotice(id) {
 
 function toastQQSignInInvalid() {
   try {
-    if (typeof host !== 'undefined' && host && host.ui && typeof host.ui.toast === 'function') {
-      host.ui.toast(String(t('QQ音乐登录已失效，请重新登录')).slice(0, 120));
+    if (typeof getHost() !== 'undefined' && getHost() && getHost().ui && typeof getHost().ui.toast === 'function') {
+      getHost().ui.toast(String(t('QQ音乐登录已失效，请重新登录')).slice(0, 120));
     }
   } catch (_) { /* 老版本宿主没有 ui.toast 时跳过提示 */ }
 }
@@ -114,7 +115,7 @@ function credentialOf(data, fallbackUin, loginType, euin) {
 
 export async function signIn() {
   // 设置项 qq:loginMode 决定用哪种扫码：wechat / qq / app
-  const mode = typeof host.setting === 'function' ? host.setting('qq:loginMode') : '';
+  const mode = typeof getHost().setting === 'function' ? getHost().setting('qq:loginMode') : '';
   if (mode === 'qq') return signInByQq();
   return signInByWeChat();
 }
@@ -130,19 +131,19 @@ async function signInByWeChat() {
   try {
     for (let failures = 0; Date.now() < deadline;) {
       check();
-      host.signInPrompt({ text: t('正在获取微信登录二维码…') });
+      getHost().signInPrompt({ text: t('正在获取微信登录二维码…') });
       let qr;
       try {
         qr = await createQr();
       } catch (e) {
         check();
         if (!e.retryable || failures++ >= 2) throw e;
-        host.signInPrompt({ text: t('网络暂时不稳定，正在重试…') });
+        getHost().signInPrompt({ text: t('网络暂时不稳定，正在重试…') });
         await sleep(1500 * failures);
         continue;
       }
       check();
-      host.signInPrompt({ qr: qr.image, text: t('请用微信扫描二维码，并在手机上确认登录') });
+      getHost().signInPrompt({ qr: qr.image, text: t('请用微信扫描二维码，并在手机上确认登录') });
 
       let wxCode = '';
       while (Date.now() < deadline) {
@@ -150,13 +151,13 @@ async function signInByWeChat() {
         const status = await pollStatus(qr.uuid);
         check();
         const hint = WX_STATUS[status.code];
-        if (hint !== undefined) host.signInPrompt({ qr: qr.image, text: t(hint) });
+        if (hint !== undefined) getHost().signInPrompt({ qr: qr.image, text: t(hint) });
         if (status.code === 405) { wxCode = status.wxCode; break; }
         if (status.code === 402) break;
         if (status.code === 403) fail('signIn', '已在微信中取消登录，请重新扫码');
         if (!(status.code in WX_STATUS)) fail('failed', t('微信返回了未知状态（{code}）', { code: status.code }));
       }
-      if (!wxCode) { host.signInPrompt({ text: t('二维码已过期，正在刷新…') }); failures = 0; continue; }
+      if (!wxCode) { getHost().signInPrompt({ text: t('二维码已过期，正在刷新…') }); failures = 0; continue; }
 
       const data = await exchangeWxCode(wxCode);
       check();
@@ -166,7 +167,7 @@ async function signInByWeChat() {
     }
     fail('signIn', '扫码登录超时，请重新点击登录');
   } finally {
-    if (current === attempt) host.signInPrompt();
+    if (current === attempt) getHost().signInPrompt();
   }
 }
 
@@ -181,21 +182,21 @@ async function signInByQq() {
   try {
     for (let failures = 0; Date.now() < deadline;) {
       check();
-      host.signInPrompt({ text: t('正在获取 QQ 登录二维码…') });
+      getHost().signInPrompt({ text: t('正在获取 QQ 登录二维码…') });
       let qr;
       try {
         qr = await createQqQr();
       } catch (e) {
         check();
         if (!e.retryable || failures++ >= 2) throw e;
-        host.signInPrompt({ text: t('网络暂时不稳定，正在重试…') });
+        getHost().signInPrompt({ text: t('网络暂时不稳定，正在重试…') });
         await sleep(1500 * failures);
         continue;
       }
       check();
-      const inPlayer = typeof host !== 'undefined' && host && !host.__console;
+      const inPlayer = typeof getHost() !== 'undefined' && getHost() && !getHost().__console;
       if (inPlayer && !qr.content) return await signInByWeChat();
-      host.signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t('请用手机 QQ 扫描二维码，并在手机上确认登录') });
+      getHost().signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t('请用手机 QQ 扫描二维码，并在手机上确认登录') });
 
       let done = null;
       while (Date.now() < deadline) {
@@ -203,14 +204,14 @@ async function signInByQq() {
         const status = await pollQqStatus(qr.qrsig);
         check();
         const hint = QQ_STATUS[status.code];
-        if (hint !== undefined && hint) host.signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t(hint) });
+        if (hint !== undefined && hint) getHost().signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t(hint) });
         if (status.code === 0) { done = status; break; }
         if (status.code === 65) break;
         if (status.code === 68) fail('signIn', '已在手机上取消登录，请重新扫码');
         if (!(status.code in QQ_STATUS)) fail('failed', t('QQ 返回了未知状态（{code}）', { code: status.code }));
         await sleep(1000);
       }
-      if (!done) { host.signInPrompt({ text: t('二维码已过期，正在刷新…') }); failures = 0; continue; }
+      if (!done) { getHost().signInPrompt({ text: t('二维码已过期，正在刷新…') }); failures = 0; continue; }
 
       const data = await exchangeQqCode(done.uin, done.sigx);
       check();
@@ -220,7 +221,7 @@ async function signInByQq() {
     }
     fail('signIn', '扫码登录超时，请重新点击登录');
   } finally {
-    if (current === attempt) host.signInPrompt();
+    if (current === attempt) getHost().signInPrompt();
   }
 }
 
@@ -277,7 +278,7 @@ export async function account() {
   // 一回落就等于「退出登录后刷新又登上了」。
   // 先按墓碑清理一遍：宿主内存里可能还留着控制台删掉的账号
   accounts.purge('qq');
-  const chosen = typeof host.setting === 'function' ? host.setting('qq:activeAccount') : '';
+  const chosen = typeof getHost().setting === 'function' ? getHost().setting('qq:activeAccount') : '';
   const all = accounts.list('qq');
   const saved = (chosen && all.find((a) => a.id === String(chosen))) || accounts.current('qq');
   if (!saved) return null;

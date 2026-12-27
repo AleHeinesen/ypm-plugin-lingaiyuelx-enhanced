@@ -5,6 +5,7 @@
 // - 有一个「当前账号」指针，account() 返回它
 // - signOut 只切走当前账号，凭据保留；要删用 removeAccount
 import { credGet, credSet } from './credential-store.js';
+import { getHost } from './host-context.js';
 
 // 凭据走 files 存储（见 credential-store.js）：宿主 storage 整表回写不会冲掉控制台刚写入的账号
 const store = {
@@ -33,7 +34,8 @@ const REMOVED = 'removedAccounts';
 
 function readSetting(name) {
   try {
-    return typeof host.setting === 'function' ? String(host.setting(name) || '') : '';
+    const host = getHost();
+    return host && typeof host.setting === 'function' ? String(host.setting(name) || '') : '';
   } catch (_) {
     return '';
   }

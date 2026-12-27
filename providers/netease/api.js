@@ -9,6 +9,7 @@ import { cleanErrorText } from "../../shared/error-text.js";
 import { credGet, credSet } from "../../shared/credential-store.js";
 import * as accounts from "../../shared/accounts.js";
 import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
+import { getHost } from '../../shared/host-context.js';
 
 const PAGE = 50;
 // 歌单一次最多载入多少首：与 QQ 一致，超限只载入前 10000 首并标 truncated，禁拖拽排序防乱序。
@@ -36,7 +37,7 @@ function withImages(artist) {
 }
 function invalidateCache(...paths) {
   try {
-    const fn = typeof host !== "undefined" && host.cache && host.cache.invalidate;
+    const fn = typeof getHost() !== "undefined" && getHost().cache && getHost().cache.invalidate;
     if (typeof fn !== "function") return;
     if (!paths.length) fn();
     else fn(paths.length === 1 ? paths[0] : paths);
@@ -47,7 +48,7 @@ const podcasts = createPodcasts({
   trackOf: model.track,
   playlistOf: model.playlist,
   t,
-  openURL: (url) => host.openURL(url),
+  openURL: (url) => getHost().openURL(url),
   sessionRevision: () => credGet('p:netease:sessionEpoch') || 0,
 });
 
@@ -117,7 +118,7 @@ export async function signIn() {
       } catch (e) {
         current();
         if (!e.retryable || retry >= 2) throw e;
-        host.signInPrompt({ qr, text: t("网络暂时不稳定，正在重试…") });
+        getHost().signInPrompt({ qr, text: t("网络暂时不稳定，正在重试…") });
         await sleep(1500 * (retry + 1));
       }
     }
@@ -126,13 +127,13 @@ export async function signIn() {
     // 不限制只能刷新三次；在宿主十分钟时限前主动结束。
     while (Date.now() < deadline) {
       current();
-      host.signInPrompt({ text: t("正在获取新的登录二维码…") });
+      getHost().signInPrompt({ text: t("正在获取新的登录二维码…") });
       const keyResult = await request("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false });
       const key = keyResult.unikey;
       if (!key) fail("failed", "网易云未返回登录二维码，请稍后重试");
       const qr = `https://music.163.com/login?codekey=${encodeURIComponent(key)}`;
       const created = Date.now();
-      host.signInPrompt({ qr, text: t("请用网易云音乐 App 扫码，并在手机上确认登录") });
+      getHost().signInPrompt({ qr, text: t("请用网易云音乐 App 扫码，并在手机上确认登录") });
       // 即使服务端一直返回等待状态，也提前轮换，避免展示已失效的旧码。
       // 次数限制还可应对系统时间被用户向后调整的情况。
       for (let poll = 0; poll < 60 && Date.now() - created < 120000; poll++) {
@@ -144,14 +145,14 @@ export async function signIn() {
         }, qr);
         switch (Number(result.code)) {
           case 800:
-            host.signInPrompt({ text: t("二维码已过期，正在刷新…") });
+            getHost().signInPrompt({ text: t("二维码已过期，正在刷新…") });
             poll = 60;
             break;
           case 801:
-            host.signInPrompt({ qr, text: t("请用网易云音乐 App 扫码，并在手机上确认登录") });
+            getHost().signInPrompt({ qr, text: t("请用网易云音乐 App 扫码，并在手机上确认登录") });
             break;
           case 802:
-            host.signInPrompt({ qr, text: t("已扫码，请在手机上确认登录") });
+            getHost().signInPrompt({ qr, text: t("已扫码，请在手机上确认登录") });
             break;
           case 803: {
             const result = await verify(cookies, current);
@@ -177,7 +178,7 @@ export async function signIn() {
     fail("signIn", "扫码登录超时，请重新点击登录");
   } finally {
     // 重新点登录后，旧调用的结果不能清掉新调用的二维码或覆盖其会话。
-    if (sequence === loginSequence) host.signInPrompt();
+    if (sequence === loginSequence) getHost().signInPrompt();
     if (!succeeded && sequence === loginSequence && (credGet('p:netease:sessionEpoch') || 0) === epoch) {
       credSet('p:netease:cookies', original ?? null);
       credSet('p:netease:account', originalAccount ?? null);
@@ -1414,7 +1415,7 @@ export async function lyrics({ id: value }) {
       }
     } catch (_) { /* 内嵌歌词是可选的，取不到时保持无歌词 */ }
   }
-  const setting = typeof host.setting === "function" ? host.setting("hideLyricTranslation") : false;
+  const setting = typeof getHost().setting === "function" ? getHost().setting("hideLyricTranslation") : false;
   const hideTranslation = setting === true || setting === "true" || setting === 1 || setting === "1";
   const result = { lrc, translation: hideTranslation ? "" : translation };
   if (lines) {
@@ -1601,7 +1602,7 @@ export function menuAction({ id: action, track, playlist }) {
     return { copy: songPageURL(track.id) };
   }
   if (action !== "open-netease") fail("unsupported", "未知菜单操作");
-  host.openURL(songPageURL(track.id));
+  getHost().openURL(songPageURL(track.id));
   return {};
 }
 
@@ -1621,7 +1622,7 @@ export async function nowPlaying({ track } = {}) {
 // 3.2+ 宿主在播放结束时调用 playEnded，同一遍不再用 scrobble 重复上报。
 function hostCallsPlayEnded() {
   try {
-    return typeof host !== "undefined" && typeof host.player?.play === "function";
+    return typeof getHost() !== "undefined" && typeof getHost().player?.play === "function";
   } catch (_) {
     return false;
   }

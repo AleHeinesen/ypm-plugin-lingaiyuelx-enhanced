@@ -23,6 +23,7 @@ import {
 import { buildTerminalLogCommand } from './shared/terminal-command.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
 import './shared/console-launcher.js';
+import { getHost } from './shared/host-context.js';
 
 const registry = { netease, qq };
 luoxue.kickAutoMaintenance();
@@ -47,9 +48,9 @@ const NOTICE_CACHE_VERSION = '2';
 function migrateLegacyStreamCache() {
   try {
     if (String(store.get('noticeCacheVersion') || '') === NOTICE_CACHE_VERSION) return;
-    const canInvalidate = typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function';
+    const canInvalidate = typeof getHost() !== 'undefined' && getHost().cache && typeof getHost().cache.invalidate === 'function';
     if (!canInvalidate) return;
-    host.cache.invalidate('stream');
+    getHost().cache.invalidate('stream');
     store.set('noticeCacheVersion', NOTICE_CACHE_VERSION);
   } catch (_) { /* 缓存迁移失败不影响播放 */ }
 }
@@ -58,8 +59,8 @@ migrateLegacyStreamCache();
 
 /** 设置项 clearSessions 是自毁开关：读到 true 就清凭据，提示用户手动关掉 */
 function honorClear() {
-  if (typeof host.setting !== 'function') return;
-  if (host.setting('clearSessions') !== 'true') return;
+  if (typeof getHost().setting !== 'function') return;
+  if (getHost().setting('clearSessions') !== 'true') return;
   for (const name of PROVIDERS) {
     try {
       // signOut 只是切走当前账号；真正删凭据要清账号表
@@ -77,8 +78,8 @@ const enabled = fallbackEnabled;
 /** 官方音源策略：off 关闭，auto 逐账号尝试，fallback 仅在源平台官方失败时借用，prefer 优先尝试指定平台官方。 */
 function officialBridgeMode() {
   try {
-    if (typeof host === 'undefined' || typeof host.setting !== 'function') return 'off';
-    const raw = host.setting('officialBridge');
+    if (typeof getHost() === 'undefined' || typeof getHost().setting !== 'function') return 'off';
+    const raw = getHost().setting('officialBridge');
     if (raw === true || raw === 1) return 'fallback';
     if (raw === false || raw === 0) return 'off';
     const value = String(raw ?? '').trim().toLowerCase();
@@ -93,8 +94,8 @@ function officialBridgeMode() {
 
 function officialBridgeProvider() {
   try {
-    if (typeof host !== 'undefined' && typeof host.setting === 'function') {
-      const raw = String(host.setting('officialBridgeProvider') || '').trim().toLowerCase();
+    if (typeof getHost() !== 'undefined' && typeof getHost().setting === 'function') {
+      const raw = String(getHost().setting('officialBridgeProvider') || '').trim().toLowerCase();
       if (PROVIDERS.includes(raw)) return raw;
     }
   } catch (e) {
@@ -109,10 +110,10 @@ function otherProvider(provider) {
 
 function readQuality(provider, fallback = '') {
   try {
-    if (typeof host.setting === 'function') {
-      const global = normalizeQualityMode(host.setting('quality'));
+    if (typeof getHost().setting === 'function') {
+      const global = normalizeQualityMode(getHost().setting('quality'));
       if (global) return global;
-      const own = normalizeQualityMode(host.setting(provider + ':quality'));
+      const own = normalizeQualityMode(getHost().setting(provider + ':quality'));
       if (own) return own;
     }
   } catch (_) { /* 设置读不到就用自动最高可用 */ }
@@ -151,8 +152,8 @@ function hasLocalLogin(name) {
 
 function readSearchMode() {
   try {
-    if (typeof host !== 'undefined' && typeof host.setting === 'function') {
-      const raw = String(host.setting('searchMode') || '').trim().toLowerCase();
+    if (typeof getHost() !== 'undefined' && typeof getHost().setting === 'function') {
+      const raw = String(getHost().setting('searchMode') || '').trim().toLowerCase();
       if (SEARCH_MODES.includes(raw)) return raw;
     }
   } catch (_) { /* 设置读取失败时使用自动 */ }
@@ -189,7 +190,7 @@ function homeOrder() {
  * 没手动选过就用最近登录的平台，避免出现「刚登完 QQ 却还在看网易云」。
  */
 function hostProviderSetting() {
-  const raw = typeof host.setting === 'function' ? host.setting('activeProvider') : '';
+  const raw = typeof getHost().setting === 'function' ? getHost().setting('activeProvider') : '';
   const name = String(raw || '').trim();
   return PROVIDERS.includes(name) ? name : '';
 }
@@ -258,8 +259,8 @@ const CONSOLE_DEAD_MESSAGE = '控制台未启动：登录与音源管理暂不�
 
 function toastNotice(message) {
   try {
-    if (typeof host !== 'undefined' && host.ui && typeof host.ui.toast === 'function') {
-      host.ui.toast(String(t(message)).slice(0, 120));
+    if (typeof getHost() !== 'undefined' && getHost().ui && typeof getHost().ui.toast === 'function') {
+      getHost().ui.toast(String(t(message)).slice(0, 120));
       return true;
     }
   } catch (_) { /* 老版本宿主没有 ui.toast 时只写日志 */ }
@@ -268,8 +269,8 @@ function toastNotice(message) {
 
 function invalidateHostCache() {
   try {
-    if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') {
-      host.cache.invalidate();
+    if (typeof getHost() !== 'undefined' && getHost().cache && typeof getHost().cache.invalidate === 'function') {
+      getHost().cache.invalidate();
     }
   } catch (_) { /* 缓存失效失败不影响本次切换 */ }
 }
@@ -296,7 +297,7 @@ function activateLocalProvider(name) {
 }
 
 function scheduleProviderPoll() {
-  if (typeof host === 'undefined' || host.__console) return;
+  if (typeof getHost() === 'undefined' || getHost().__console) return;
   if (typeof setTimeout !== 'function') return;
   const tick = async () => {
     try {
@@ -436,8 +437,8 @@ export async function profile() {
 /** 播放器原生扫码登录：按面板「登录平台」设置（缺省当前平台）扫码，成功后账号入账号表并成为当前平台。加新账号走面板退出→选平台→登录，不从菜单进。 */
 export async function signIn() {
   honorClear();
-  const chosen = typeof host !== 'undefined' && typeof host.setting === 'function'
-    ? String(host.setting('signInProvider') || '').trim()
+  const chosen = typeof getHost() !== 'undefined' && typeof getHost().setting === 'function'
+    ? String(getHost().setting('signInProvider') || '').trim()
     : '';
   const name = PROVIDERS.includes(chosen) ? chosen : (effectiveProvider() || PRIMARY);
   enterCallBudget(9 * 60 * 1000);
@@ -1043,8 +1044,8 @@ function officialQualityText(provider, result, audioInfo) {
 
 async function currentHostTrackId() {
   try {
-    if (typeof host === 'undefined' || !host.player || typeof host.player.current !== 'function') return null;
-    const state = await host.player.current();
+    if (typeof getHost() === 'undefined' || !getHost().player || typeof getHost().player.current !== 'function') return null;
+    const state = await getHost().player.current();
     const id = state && state.track && state.track.id;
     return id != null ? String(id) : null;
   } catch (e) {
@@ -1416,8 +1417,8 @@ function recentStreamResult(key) {
 async function streamNoticeLive(value, silent) {
   if (silent) return false;
   try {
-    if (typeof host === 'undefined' || !host.player || typeof host.player.current !== 'function') return false;
-    const state = await host.player.current();
+    if (typeof getHost() === 'undefined' || !getHost().player || typeof getHost().player.current !== 'function') return false;
+    const state = await getHost().player.current();
     const current = state && state.track && state.track.id;
     if (current == null) return false;
     return sameNoticeTrack(String(current), String(value ?? ''));
@@ -1834,12 +1835,12 @@ export async function menuAction(args) {
   }
   if (args?.id === 'open-console') {
     if (!isConsoleAlive()) return { toast: t(CONSOLE_DEAD_MESSAGE) };
-    if (typeof host === 'undefined' || typeof host.openURL !== 'function') {
+    if (typeof getHost() === 'undefined' || typeof getHost().openURL !== 'function') {
       console.warn('[multisource] 宿主不支持 host.openURL，无法自动打开控制台，请手动访问 ' + CONSOLE_URL);
       return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
     }
     try {
-      host.openURL(CONSOLE_URL);
+      getHost().openURL(CONSOLE_URL);
     } catch (e) {
       console.warn('[multisource] 自动打开控制台失败：' + cleanErrorText(e) + '，请手动访问 ' + CONSOLE_URL);
       return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };

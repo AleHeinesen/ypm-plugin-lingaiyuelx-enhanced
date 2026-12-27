@@ -1,4 +1,5 @@
 import { QUALITY_MODES, normalizeQualityMode } from './audio-probe.js';
+import { getHost } from './host-context.js';
 
 // 两个音源的 storage 键会撞车（都用 account / sessionEpoch），按前缀隔离。
 // 宿主只给一个全局 host，所以每个 provider 拿自己的作用域访问器。
@@ -7,9 +8,9 @@ const PREFIX = 'p:';
 export function scoped(provider) {
   const key = (name) => PREFIX + provider + ':' + name;
   return {
-    get: (name) => host.storage.get(key(name)),
-    set: (name, value) => host.storage.set(key(name), value),
-    remove: (name) => host.storage.remove(key(name)),
+    get: (name) => getHost().storage.get(key(name)),
+    set: (name, value) => getHost().storage.set(key(name), value),
+    remove: (name) => getHost().storage.remove(key(name)),
   };
 }
 
@@ -28,5 +29,6 @@ export function qualityOf(provider) {
 
 export function setting(provider, name) {
   const key = name === undefined ? String(provider) : provider + ':' + name;
-  return typeof host.setting === 'function' ? host.setting(key) : '';
+  const host = getHost();
+  return host && typeof host.setting === 'function' ? host.setting(key) : '';
 }

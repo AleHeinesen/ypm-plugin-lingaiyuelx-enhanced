@@ -11,6 +11,7 @@ import { remainingMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
 import { markQQSignInInvalid } from './login.js';
+import { getHost } from '../../shared/host-context.js';
 // 显式导出，便于宿主安装前静态识别能力。
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
 
@@ -312,7 +313,7 @@ function cacheSet(key, value) {
 
 function invalidateCache(...paths) {
   try {
-    const fn = typeof host !== 'undefined' && host.cache && host.cache.invalidate;
+    const fn = typeof getHost() !== 'undefined' && getHost().cache && getHost().cache.invalidate;
     if (typeof fn !== 'function') return;
     if (!paths.length) fn();
     else fn(paths.length === 1 ? paths[0] : paths);
@@ -1432,7 +1433,7 @@ export async function postComment({ id: value, text, replyTo } = {}) {
   } catch (error) {
     if (Number(error?.businessCode) === 10009) {
       const url = error?.data?.VerifyUrl || error?.data?.data?.VerifyUrl || '';
-      if (url) host.openURL(url);
+      if (url) getHost().openURL(url);
       fail('failed', 'QQ 音乐要求完成安全验证后才能发表评论，请在打开的页面完成验证后重试');
     }
     throw error;
@@ -1441,7 +1442,7 @@ export async function postComment({ id: value, text, replyTo } = {}) {
   if (subCode !== 0) {
     if (subCode === 10009) {
       const url = data?.VerifyUrl || data?.data?.VerifyUrl || '';
-      if (url) host.openURL(url);
+      if (url) getHost().openURL(url);
       fail('failed', 'QQ 音乐要求完成安全验证后才能发表评论，请在打开的页面完成验证后重试');
     }
     fail('failed', t('QQ 音乐发表评论失败（{code}）：{message}', {
@@ -2193,6 +2194,6 @@ export function trackMenu({ track } = {}) {
 }
 export function menuAction({ id, track }) {
   if (id !== 'open-qqmusic') fail('unsupported', '未知菜单操作');
-  host.openURL(`https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(resourceId(track.id))}`);
+  getHost().openURL(`https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(resourceId(track.id))}`);
   return {};
 }

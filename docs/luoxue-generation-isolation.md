@@ -24,8 +24,18 @@
 - 旧 handler 被超时/放弃后旧代 lx 退役：任何旧代请求（含旧代全局保留的 `{lx}`/`[lx]`/函数载体）均异步返回
   `REQUEST_ABANDONED`，不进入 trace / allowlist / backend 统计 / fetch；后续新 job 惰性创建全新 vm 代。
 - `eval` / `Function` 使用 sandbox 原生实现，direct eval 词法作用域、语句完成值、`var` 声明语义保持正常。
+- 动态探测 `probeScript` 与正式执行复用同一条路径：有 `node:vm` 时在本代新 sandbox 内执行，并关闭宿主观察值注入/回写；
+  无 `node:vm` 时走下方已移除宿主全局的 fail-closed 执行。`checkScriptText` 只做语法编译校验，不执行脚本。
 
 ## 无独立 realm（QuickJS 播放器 / `node:vm` 不可用）：fail-closed
+- 同 realm 无法提供独立 `globalThis`，因此执行不可信脚本前先由 `shared/host-context.js` 锁定插件已捕获的
+  宿主引用，再把 `globalThis` 上的 `host`、`process`、`require`、`module`、`exports`、`__dirname`、`__filename`、
+  `global`、`Buffer`、`setImmediate`、`clearImmediate` 删除（不可删除时置为 `undefined` 并复查）；删除持续到进程结束，
+  避免异步定时器/回调稍后重新读到宿主能力。插件自身及 `console` / `providers` / `shared` 均通过捕获引用继续工作。
+  脚本即使经 `({}).constructor.constructor('return this')()` 或 `lx.send.constructor('return this')()` 取得真实全局，
+  也读不到 `host` / `host.files` 凭据或 `process`；无法完成上述移除时 fail-closed 拒绝执行。
+- 此路径仍是同 realm：脚本可以修改其余全局对象与定时器，隔离强度低于 Node `node:vm`；仅作为宿主不提供 `node:vm`
+  时的降级路径，不宣称具备独立 realm 级隔离。
 - 不做同 realm 的 Proxy/Function/eval 遮蔽，也不因 handler 被放弃而重新执行脚本。
 - 某 job 被放弃时进入排空（drain/quarantine）：旧 `lx.request` 一律 `REQUEST_ABANDONED`；同源新请求排队等待，
   不启动新 job，直到旧 raw handler Promise 真正 settle 后清理旧定时器、解除排空并复用原 host（保留初始化状态）。
@@ -44,6 +54,11 @@
   只能等待或明确超时失败（fail-closed），需要重新导入/重载脚本才能恢复。
 - 评估过“仅旧 handler 未 settle 才重建/复用旧 lx”：放弃时 handler 通常尚未 settle，而同 realm 复用无法保证旧
   异步续体不触达新 job，故不采用；Node/vm 路径以独立 realm 承担隔离成本。
+
+## 探测与测试
+- `probeScript` 使用临时脚本状态执行探测，不持久化脚本，不污染已加载列表/基线/缓存；探测结束清理脚本定时器并退役临时 lx。
+- 安全回归测试见 `tests/qa-p0-script-isolation.test.mjs`：覆盖真实 vm 与模拟无 vm 下 `host.files.readText('credentials.json')`、
+  `process`、构造器链逃逸均不可读；无 vm fail-closed 新代脚本移除宿主全局后，正常脚本的 `lx.request`/console/timers、取址与插件核心接口仍工作。
 
 ## 测试观察说明
 - 宿主测试通过 `__` 前缀纯数据宿主观察通道读取脚本结果（仅纯 JSON 数据，按代次所有权合并）；
