@@ -1049,6 +1049,76 @@ export async function deletePlaylist({ id: value } = {}) {
   });
 }
 
+/**
+ * Reorder the current user's created playlists in QQ Music cloud using
+ * music.musicasset.PlaylistSeqCtrl.SeqPlaylist (from official QQ Music Mac client's
+ * QMFolderOrderCgi). Only created playlists support arbitrary cloud reordering; collected
+ * playlists are rejected rather than faking local-only sorting.
+ */
+export async function reorderPlaylists({ ids = [], mine = true } = {}) {
+  if (!mine) fail('unsupported', 'QQ 音乐暂不支持调整收藏歌单顺序');
+  requireAccount();
+  const requested = [];
+  const seen = new Set();
+  for (const value of Array.isArray(ids) ? ids : []) {
+    const tid = String(numeric(value));
+    if (seen.has(tid)) continue;
+    seen.add(tid);
+    requested.push(tid);
+  }
+  if (!requested.length) return;
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  return serializeMove(`reorder:${key}`, async () => {
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const credential = currentCredential();
+    const created = await fetchCreatedPlaylists(credential, { cache: false });
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const existing = [];
+    const existingSet = new Set();
+    for (const item of created) {
+      const dirId = Number(item.dirid ?? item.dirId);
+      if (specialDir(dirId)) continue;
+      if (model.playlist(item, { mine: true }).fixed) continue;
+      const tid = Number(item.tid ?? item.disstid ?? item.dissid);
+      if (!Number.isSafeInteger(tid) || tid <= 0) continue;
+      const tidStr = String(tid);
+      if (existingSet.has(tidStr)) continue;
+      existingSet.add(tidStr);
+      existing.push(tidStr);
+    }
+    const v_strTid = [];
+    const placed = new Set();
+    for (const tid of requested) {
+      if (!existingSet.has(tid) || placed.has(tid)) continue;
+      placed.add(tid);
+      v_strTid.push(tid);
+    }
+    for (const tid of existing) {
+      if (placed.has(tid)) continue;
+      placed.add(tid);
+      v_strTid.push(tid);
+    }
+    if (v_strTid.length < 2) return;
+    await playlistWriteCgi(
+      'music.musicasset.PlaylistSeqCtrl',
+      'SeqPlaylist',
+      {
+        v_strTid,
+        comm: {
+          guid: guid(),
+          wid: 0,
+          phonetype: 'MAC',
+        },
+      },
+      credential,
+    );
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    invalidateCreatedPlaylists();
+    invalidateCache('library/playlists');
+  });
+}
+
 async function manipulatePlaylistTracks(method, value, trackIds) {
   requireAccount();
   const rawId = String(numeric(value));
