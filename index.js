@@ -966,6 +966,16 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
   return api.movePlaylistTrack({ id, from, to });
 }
 
+export async function reorderPlaylists({ ids = [], mine = true } = {}) {
+  enterCallBudget();
+  const list = Array.isArray(ids) ? ids : [];
+  if (!list.length) return;
+  const first = target(list[0]);
+  if (!first.api || typeof first.api.reorderPlaylists !== "function") throw unsupportedOperation();
+  const rawIds = list.map((value) => target(value).id);
+  return first.api.reorderPlaylists({ ids: rawIds, mine: Boolean(mine) });
+}
+
 export async function saveAlbum({ id: value, on } = {}) {
   enterCallBudget();
   const { api, id } = target(value);

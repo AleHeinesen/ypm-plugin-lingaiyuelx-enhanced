@@ -945,6 +945,42 @@ export async function deletePlaylist({ id: value }) {
   invalidateCache("library/playlists", "profile", `playlist/${playlistId}`);
 }
 
+export async function reorderPlaylists({ ids = [], mine = true } = {}) {
+  requireAccount();
+  const wanted = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(ids) ? ids : []) {
+    const pid = id(raw);
+    if (!seen.has(pid)) {
+      seen.add(pid);
+      wanted.push(pid);
+    }
+  }
+  if (!wanted.length) return;
+  const current = await playlists();
+  const group = current.filter((p) => Boolean(p.mine) === Boolean(mine));
+  const fixedIds = group.filter((p) => p.fixed).map((p) => String(p.id));
+  const movableSet = new Set(group.filter((p) => !p.fixed).map((p) => String(p.id)));
+  const ordered = [...fixedIds];
+  const added = new Set(fixedIds);
+  for (const pid of wanted) {
+    if (movableSet.has(pid) && !added.has(pid)) {
+      ordered.push(pid);
+      added.add(pid);
+    }
+  }
+  for (const p of group) {
+    const pid = String(p.id);
+    if (!added.has(pid)) {
+      ordered.push(pid);
+      added.add(pid);
+    }
+  }
+  if (ordered.length <= 1) return;
+  await api("/api/playlist/order/update", { ids: `[${ordered.join(",")}]` });
+  invalidateCache("library/playlists", "profile");
+}
+
 async function manipulatePlaylist(op, value, trackIds) {
   if (isPodcastPlaylist(value) || isPodcastTrack(value) || (Array.isArray(trackIds) && trackIds.some(isPodcastTrack))) {
     fail("unsupported", "播客暂不支持此操作");
