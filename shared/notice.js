@@ -82,6 +82,12 @@ function pruneNotices(now = Date.now()) {
   trimLimit(seenTracks, SEEN_LIMIT);
 }
 
+function cacheApi() {
+  return typeof host !== 'undefined' && host && host.cache &&
+    typeof host.cache.readText === 'function' && typeof host.cache.write === 'function'
+    ? host.cache : null;
+}
+
 function filesApi() {
   return typeof host !== 'undefined' && host && host.files &&
     typeof host.files.readText === 'function' && typeof host.files.write === 'function'
@@ -92,9 +98,14 @@ function loadNoticeMemories() {
   if (memoriesLoaded) return;
   memoriesLoaded = true;
   try {
+    const cache = cacheApi();
     const files = filesApi();
-    if (!files) return;
-    const text = files.readText(NOTICE_FILE);
+    let text = cache ? cache.readText(NOTICE_FILE) : '';
+    let migrated = false;
+    if (!text && files) {
+      text = files.readText(NOTICE_FILE);
+      if (text && cache) migrated = true;
+    }
     if (!text) return;
     const saved = JSON.parse(text);
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
@@ -112,20 +123,39 @@ function loadNoticeMemories() {
       });
     }
     trimLimit(noticeMemories, MEMORY_LIMIT);
+    if (migrated) {
+      persistNoticeMemories();
+      try { if (typeof files.remove === 'function') files.remove(NOTICE_FILE); } catch (_) { /* 忽略 */ }
+    }
   } catch (_) { /* 提示记忆读取失败不影响播放 */ }
 }
 
 function persistNoticeMemories() {
   try {
-    const files = filesApi();
-    if (!files) return;
+    const store = cacheApi() || filesApi();
+    if (!store) return;
     const saved = {};
     for (const [key, item] of noticeMemories) {
       if (!item || !item.text) continue;
       saved[key] = { kind: item.kind, text: item.text, at: item.at, startAt: item.startAt || 0 };
     }
-    files.write(NOTICE_FILE, JSON.stringify(saved));
+    store.write(NOTICE_FILE, JSON.stringify(saved));
   } catch (_) { /* 提示记忆写入失败不影响播放 */ }
+}
+
+export function clearNoticeCache() {
+  pendingNotices.clear();
+  noticeMemories.clear();
+  seenTracks.clear();
+  memoriesLoaded = true;
+  try {
+    const cache = cacheApi();
+    if (cache && typeof cache.remove === 'function') cache.remove(NOTICE_FILE);
+  } catch (_) { /* 忽略 */ }
+  try {
+    const files = filesApi();
+    if (files && typeof files.remove === 'function') files.remove(NOTICE_FILE);
+  } catch (_) { /* 忽略 */ }
 }
 
 function toastText(text) {

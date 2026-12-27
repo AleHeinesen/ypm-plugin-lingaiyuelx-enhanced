@@ -2,7 +2,7 @@
 // 这样 Web 控制台能直接复用插件自己的 provider 代码，不必重写登录/加密逻辑。
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -71,16 +71,111 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
 
   const children = new Set();
   const filesRoot = path.join(dataDir, 'files');
+  const cacheDir = path.join(dataDir, 'cache');
+  const cacheLogsDir = path.join(cacheDir, 'logs');
 
-  function fileTarget(name) {
+  function safeTarget(root, prefix, name) {
     const raw = String(name ?? '');
     const parts = raw.split(/[\\/]/);
     if (!raw || raw.includes(':') || path.isAbsolute(raw) ||
       parts.some((part) => !part || part === '.' || part === '..')) {
-      throw new Error('files: invalid name: ' + raw);
+      throw new Error(prefix + ': invalid name: ' + raw);
     }
-    return path.join(filesRoot, ...parts);
+    return path.join(root, ...parts);
   }
+
+  function fileTarget(name) {
+    return safeTarget(filesRoot, 'files', name);
+  }
+
+  function cacheTarget(name) {
+    return safeTarget(cacheDir, 'cache', name);
+  }
+
+  function localDay(d = new Date()) {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  function pruneOldDailyLogs(dir, retentionDays = 3) {
+    if (!existsSync(dir)) return;
+    const now = new Date();
+    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - retentionDays).getTime();
+    try {
+      for (const name of readdirSync(dir)) {
+        const m = /-(\d{4})-(\d{2})-(\d{2})\.log$/.exec(name);
+        if (!m) continue;
+        const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
+        if (ts < cutoff) {
+          try { unlinkSync(path.join(dir, name)); } catch (_) { /* 忽略 */ }
+        }
+      }
+    } catch (_) { /* 忽略 */ }
+  }
+
+  function appendDailyLog(name, text) {
+    if (!text) return;
+    const base = String(name || '').replace(/\.log$/i, '');
+    if (!base || /[\\/:]/.test(base) || base === '.' || base === '..') {
+      throw new Error('cache: invalid log name: ' + name);
+    }
+    mkdirSync(cacheLogsDir, { recursive: true });
+    const file = path.join(cacheLogsDir, base + '.log');
+    const today = localDay();
+    try {
+      if (existsSync(file)) {
+        const st = statSync(file);
+        if (st.size > 0) {
+          const modDay = localDay(st.mtime);
+          if (modDay !== today) {
+            const archive = path.join(cacheLogsDir, `${base}-${modDay}.log`);
+            if (existsSync(archive)) {
+              appendFileSync(archive, readFileSync(file));
+              unlinkSync(file);
+            } else {
+              renameSync(file, archive);
+            }
+            pruneOldDailyLogs(cacheLogsDir, 3);
+          }
+        }
+      }
+    } catch (_) { /* 忽略轮转异常 */ }
+    appendFileSync(file, String(text), 'utf8');
+  }
+
+  const cache = {
+    invalidate() {},
+    write(name, data) {
+      const file = cacheTarget(name);
+      mkdirSync(path.dirname(file), { recursive: true });
+      const temp = file + '.' + process.pid + '.tmp';
+      writeFileSync(temp, toBytes(data));
+      renameSync(temp, file);
+      return pathToFileURL(file).href;
+    },
+    read(name) {
+      const file = cacheTarget(name);
+      if (!existsSync(file)) return null;
+      return new Uint8Array(readFileSync(file));
+    },
+    readText(name) {
+      const file = cacheTarget(name);
+      if (!existsSync(file)) return null;
+      return readFileSync(file, 'utf8');
+    },
+    remove(name) {
+      const file = cacheTarget(name);
+      try { unlinkSync(file); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+    },
+    clear() {
+      if (!existsSync(cacheDir)) return;
+      for (const entry of readdirSync(cacheDir)) {
+        try { rmSync(path.join(cacheDir, entry), { recursive: true, force: true }); } catch (_) { /* 忽略 */ }
+      }
+    },
+    appendLog: appendDailyLog,
+  };
+  pruneOldDailyLogs(cacheLogsDir, 3);
 
   function toBytes(data) {
     if (typeof data === 'string') return Buffer.from(data, 'utf8');
@@ -124,6 +219,7 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
     arch: process.arch === 'x64' ? 'amd64' : process.arch,
     dir: pluginDir,
     dataDir,
+    cacheDir,
     setting: (key) => getSettings()?.[key] ?? '',
     t: (message) => message,
     language: () => 'zh-CN',
@@ -132,6 +228,7 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
       set: setValue,
       remove: removeValue,
     },
+    cache,
     files,
     crypto: {
       md5: (t) => crypto.createHash('md5').update(String(t), 'utf8').digest('hex'),
@@ -194,6 +291,8 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
 
   return {
     files,
+    cache,
+    cacheDir,
     storage: {
       get: getValue,
       set: setValue,

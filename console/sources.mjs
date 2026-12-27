@@ -63,8 +63,10 @@ function allSubscriptionSpecs(sub) {
 }
 
 const SUB_FILE = 'luoxue/subscription.json';
-const HEALTH_FILE = 'luoxue/health.json';
-const EVALUATION_FILE = 'luoxue/evaluation.json';
+const HEALTH_FILE = 'health.json';
+const LEGACY_HEALTH_FILE = 'luoxue/health.json';
+const EVALUATION_FILE = 'evaluation.json';
+const LEGACY_EVALUATION_FILE = 'luoxue/evaluation.json';
 const HEALTH_VERSION = 3;
 
 const SYNC_INTERVAL = 6 * 60 * 60 * 1000;
@@ -1366,7 +1368,8 @@ async function testSource(entry, quality, prevRecord) {
   return summarizeSourceRecord(record, entry);
 }
 
-export function createSourceManager({ getApi, files, log, getSettings }) {
+export function createSourceManager({ getApi, files, cache, log, getSettings }) {
+  const cacheStore = cache && typeof cache.readText === 'function' && typeof cache.write === 'function' ? cache : null;
   const logf = (message) => { try { if (typeof log === 'function') log(message); } catch (_) { /* 忽略 */ } };
   let syncing = false;
   let checking = false;
@@ -1444,14 +1447,52 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     writeJson(SUB_FILE, value);
   }
 
+  function readCacheJson(name, legacyName, fallback) {
+    if (cacheStore) {
+      try {
+        const text = cacheStore.readText(name);
+        if (text && text.trim()) {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed === 'object') return parsed;
+        }
+      } catch (e) {
+        logf('[sources] 读取缓存 ' + name + ' 失败：' + sanitizeMessage(e));
+      }
+      if (legacyName) {
+        const legacy = readJson(legacyName, null);
+        if (legacy && typeof legacy === 'object') {
+          try {
+            cacheStore.write(name, JSON.stringify(legacy));
+            if (typeof files.remove === 'function') files.remove(legacyName);
+          } catch (_) { /* 忽略迁移清理异常 */ }
+          return legacy;
+        }
+      }
+      return fallback;
+    }
+    return readJson(legacyName || name, fallback);
+  }
+
+  function writeCacheJson(name, legacyName, value) {
+    if (cacheStore) {
+      try {
+        cacheStore.write(name, JSON.stringify(value));
+      } catch (e) {
+        logf('[sources] 写入缓存 ' + name + ' 失败：' + sanitizeMessage(e));
+      }
+      return;
+    }
+    writeJson(legacyName || name, value);
+  }
+
   function readHealth() {
-    const raw = readJson(HEALTH_FILE, null) || {};
+    const raw = readCacheJson(HEALTH_FILE, LEGACY_HEALTH_FILE, null) || {};
     const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : {};
     return { version: 1, updatedAt: 0, checking: false, ...raw, sources };
   }
 
   function writeHealth(value) {
-    writeJson(HEALTH_FILE, value);
+    writeCacheJson(HEALTH_FILE, LEGACY_HEALTH_FILE, value);
   }
 
   async function rebuildRoutes() {
@@ -1513,7 +1554,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
 
   function readSavedEvaluation() {
     if (!savedEvaluationLoaded) {
-      savedEvaluation = readJson(EVALUATION_FILE, null);
+      savedEvaluation = readCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, null);
       savedEvaluationLoaded = true;
     }
     return savedEvaluation;
@@ -1529,7 +1570,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     const snapshot = evaluationSnapshot(job);
     savedEvaluation = snapshot;
     savedEvaluationLoaded = true;
-    writeJson(EVALUATION_FILE, snapshot);
+    writeCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, snapshot);
     return snapshot;
   }
 
