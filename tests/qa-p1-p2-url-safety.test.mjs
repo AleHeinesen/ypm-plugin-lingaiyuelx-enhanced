@@ -181,6 +181,42 @@ test('P2-1 downloadRemoteText：流式体积上限即时中止，重定向逐跳
     }),
     (err) => err && err.code === 'UNSAFE_URL',
   );
+
+  // 无 getReader 的宿主必须拒绝，不能回退 response.text() 全量读取后判超限
+  let noReaderTextCalls = 0;
+  await assert.rejects(
+    downloadRemoteText('https://safe.example/no-stream.js', {
+      maxBytes: 8,
+      resolveHost: publicDns,
+      fetchImpl: async () => ({
+        ok: true, status: 200, headers: new Map(), url: 'https://safe.example/no-stream.js',
+        async text() { noReaderTextCalls++; return 'small'; },
+      }),
+    }),
+    (err) => err && /不支持流式读取|无法保证下载体积上限/.test(err.message),
+  );
+  assert.equal(noReaderTextCalls, 0, '无流式读取时不得调用 response.text()');
+
+  // DNS rebinding：请求后二次解析结果变为私网，应在读取响应体前拒绝
+  let rebindLookups = 0;
+  let rebindBodyRead = false;
+  await assert.rejects(
+    downloadRemoteText('https://rebind.example/rebound.js', {
+      resolveHost: async () => {
+        rebindLookups++;
+        return rebindLookups === 1 ? ['93.184.216.34'] : ['10.0.0.7'];
+      },
+      fetchImpl: async () => {
+        const resp = streamResponse([new TextEncoder().encode('ok')]);
+        const originalGetReader = resp.body.getReader.bind(resp.body);
+        resp.body.getReader = () => { rebindBodyRead = true; return originalGetReader(); };
+        return resp;
+      },
+    }),
+    (err) => err && err.code === 'UNSAFE_URL' && /解析到本机|内网|保留/.test(err.message),
+  );
+  assert.ok(rebindLookups >= 2, '请求后应二次解析 DNS 校验');
+  assert.equal(rebindBodyRead, false, '二次校验失败时不得读取响应体');
 });
 
 test('P2-1 importFromUrl 与 console normalizeCustomRepo 复用安全校验', async (t) => {

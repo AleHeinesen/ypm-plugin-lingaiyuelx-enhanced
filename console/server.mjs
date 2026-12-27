@@ -20,7 +20,7 @@ import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
-import { createProbeLogWriter, redactSensitiveText } from './probe-log.mjs';
+import { createProbeLogger } from './probe-log.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -127,29 +127,12 @@ const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
 const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
 const PROBE_FILE = process.env.YPM_PROBE_LOG || path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
-const appendProbeLog = createProbeLogWriter(PROBE_FILE);
-const rawConsoleLog = console.log.bind(console);
-const log = (msg) => {
-  const line = new Date().toISOString().slice(11, 19) + ' ' + msg;
-  rawConsoleLog(line);
-  try { appendProbeLog(line + '\n'); } catch { /* 落盘失败不影响主流程 */ }
-};
+// 先脱敏消息体，再加时间戳写入探针日志；并镜像 console.log/warn/error。
+const { log } = createProbeLogger(PROBE_FILE);
 // 第三方洛雪脚本偶尔会抛出没人接管的异步拒绝；控制台不能因此退出
 process.on('unhandledRejection', (reason) => {
   log('捕获未处理的异步错误（已忽略）: ' + (reason && reason.message ? reason.message : String(reason)));
 });
-// 插件里的 console.log 走的是本进程 stdout，重定向到文件时可能被缓冲；
-// 这里同步镜像一份到独立文件，扫码探针才不会丢；写入前脱敏且按大小轮转。
-for (const level of ['log', 'warn', 'error']) {
-  const original = console[level].bind(console);
-  console[level] = (...args) => {
-    original(...args);
-    try {
-      const line = new Date().toISOString().slice(11, 19) + ' [' + level + '] ' + args.map(String).join(' ');
-      appendProbeLog(redactSensitiveText(line) + '\n');
-    } catch { /* 忽略 */ }
-  };
-}
 
 function readPluginSettingDefaults() {
   try {
@@ -562,16 +545,6 @@ function isAllowedReferer(value, allowed) {
   return allowed.has(parsed.host.toLowerCase());
 }
 
-function requestHasBody(req) {
-  const lengthHeader = req.headers['content-length'];
-  if (lengthHeader !== undefined) {
-    const length = Number(lengthHeader);
-    if (!Number.isFinite(length)) return true;
-    return length > 0;
-  }
-  return Boolean(req.headers['transfer-encoding']);
-}
-
 function isJsonContentType(value) {
   const type = String(value || '').split(';', 1)[0].trim().toLowerCase();
   return type === 'application/json';
@@ -647,7 +620,7 @@ const server = http.createServer(async (req, res) => {
     if (String(req.headers['sec-fetch-site'] || '').trim().toLowerCase() === 'cross-site') {
       return json(res, 403, { error: '拒绝跨站请求' });
     }
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(req.method || '').toUpperCase()) && requestHasBody(req) && !isJsonContentType(req.headers['content-type'])) {
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(req.method || '').toUpperCase()) && !isJsonContentType(req.headers['content-type'])) {
       return json(res, 415, { error: '状态变更请求必须使用 Content-Type: application/json' });
     }
     if (url.pathname === '/' || url.pathname === '/index.html') {

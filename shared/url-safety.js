@@ -268,19 +268,6 @@ function getHeader(headers, name) {
   return '';
 }
 
-function byteLengthOfText(text) {
-  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(text).byteLength;
-  let bytes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code < 0x80) bytes += 1;
-    else if (code < 0x800) bytes += 2;
-    else if (code >= 0xd800 && code <= 0xdbff) { bytes += 4; i++; }
-    else bytes += 3;
-  }
-  return bytes;
-}
-
 function decodeBytes(chunks, total) {
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -323,9 +310,10 @@ async function readTextBounded(response, maxBytes) {
     }
     return decodeBytes(chunks, total);
   }
-  const text = await response.text();
-  if (byteLengthOfText(text) > maxBytes) throw new Error('内容过大');
-  return text;
+  // 无法流式读取的宿主无法在超限时立即中止，也不能用 response.text() 全量读入后
+  // 再按长度判断（4MB 上限会被绕过），因此 fail-closed 拒绝，而不是回退全量读取。
+  try { if (response.body && typeof response.body.cancel === 'function') await response.body.cancel(); } catch (_) {}
+  throw Object.assign(new Error('当前宿主不支持流式读取，无法保证下载体积上限，已拒绝下载'), { code: 'UNSUPPORTED_STREAM' });
 }
 
 /**
@@ -365,6 +353,9 @@ export async function downloadRemoteText(rawUrl, options = {}) {
         const finalChecked = await validateRemoteUrl(String(response.url), options);
         currentUrl = finalChecked.href;
       }
+      // 请求完成后再做一次 DNS/地址校验（best-effort，缩小 DNS rebinding TOCTOU 窗口；
+      // 在 fetch 不支持固定已解析 IP 的宿主上无法完全消除，文档会注明残余风险）。
+      await validateRemoteUrl(currentUrl, options);
       if (!response || !response.ok) {
         const err = new Error('HTTP ' + (response && response.status ? response.status : 0));
         err.status = status;

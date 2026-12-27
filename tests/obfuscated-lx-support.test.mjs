@@ -95,9 +95,27 @@ function mockFetch(map) {
     if (!entry) throw new Error('未预期的地址：' + key);
     if (entry instanceof Error) throw entry;
     const body = typeof entry === 'function' ? entry(url, init) : entry;
+    const bytes = new TextEncoder().encode(String(body.text == null ? '' : body.text));
     return {
       ok: body.ok !== false,
       status: body.status || 200,
+      headers: new Map(),
+      url: key,
+      body: {
+        async cancel() {},
+        getReader() {
+          let sent = false;
+          return {
+            async read() {
+              if (sent) return { done: true, value: undefined };
+              sent = true;
+              return { done: false, value: bytes };
+            },
+            async cancel() {},
+            releaseLock() {},
+          };
+        },
+      },
       text: async () => body.text,
     };
   };

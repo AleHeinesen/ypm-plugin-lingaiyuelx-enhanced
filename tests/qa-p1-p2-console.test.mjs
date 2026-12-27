@@ -6,6 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { redactSensitiveText, createProbeLogWriter, appendBoundedLogLine } from '../console/probe-log.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -110,14 +111,19 @@ test('P1-2 控制台 HTTP：Host/Origin/Referer/Sec-Fetch-Site、Content-Type、
   assert.equal(readSettings().hideLyricTranslation, true);
   assert.equal(readSettings().sourceName, 'qa-source');
 
-  // localhost Host/Origin 同样合法；空 body POST 允许（无需 Content-Type）
+  // localhost Host/Origin 同样合法；空 body 状态变更也必须带 JSON Content-Type
   const localhostRes = await rawRequest(port, {
     method: 'GET', path: '/api/status',
     headers: { Host: 'localhost:' + port, Origin: 'http://localhost:' + port },
   });
   assert.equal(localhostRes.status, 200, localhostRes.text);
-  const emptyPostRes = await rawRequest(port, { method: 'POST', path: '/api/settings', headers: { Host: '127.0.0.1:' + port } });
-  assert.equal(emptyPostRes.status, 200, emptyPostRes.text);
+  const emptyNoTypeRes = await rawRequest(port, { method: 'POST', path: '/api/settings', headers: { Host: '127.0.0.1:' + port } });
+  assert.equal(emptyNoTypeRes.status, 415, '空 body POST 缺少 Content-Type 应 415');
+  const emptyTextRes = await rawRequest(port, { method: 'POST', path: '/api/settings', headers: { Host: '127.0.0.1:' + port, 'Content-Type': 'text/plain' } });
+  assert.equal(emptyTextRes.status, 415, '空 body text/plain POST 应 415');
+  const emptyJsonRes = await rawRequest(port, { method: 'POST', path: '/api/settings', headers: { Host: '127.0.0.1:' + port, 'Content-Type': 'application/json' } });
+  assert.equal(emptyJsonRes.status, 200, emptyJsonRes.text);
+  assert.equal(readSettings().fallback, 'false', '被拒绝的空 body POST 不得修改设置');
 
   // 非法 Host / Origin / Referer / 跨站 Sec-Fetch-Site 全部 403
   for (const [label, headers] of [
@@ -208,6 +214,23 @@ test('P2-4 探针日志脱敏与轮转：敏感字段隐藏、保留诊断信息
   assert.ok(!/\babc\b|\bdef\b|\bxyz\b|\b123\b/.test(headers), 'Header 凭据应整体隐藏');
   assert.ok(headers.includes('状态：播放失败'));
 
+  // 带时间戳前缀的真实写入形态：Authorization/Cookie/Set-Cookie 整行隐藏，raw cookie 键值也隐藏
+  const timestamped = redactSensitiveText([
+    '12:00:00 [warn] Authorization: Bearer SECRET_BEARER',
+    '12:00:00 [warn] Cookie: MUSIC_U=SECRET_MUSIC; __csrf=SECRET_CSRF; qqmusic_key=SECRET_QKEY',
+    '12:00:00 [warn] Set-Cookie: sid=SECRET_SID; Path=/; HttpOnly',
+    '12:00:00 [warn] 诊断 raw MUSIC_U=SECRET_RAW_MUSIC; __csrf=SECRET_RAW_CSRF; qqmusic_key=SECRET_RAW_QKEY; uin=SECRET_RAW_UIN; skey=SECRET_RAW_SKEY; p_skey=SECRET_RAW_PSKEY; psrf_qqunionid=SECRET_RAW_UNION; wxuin=SECRET_RAW_WXUIN',
+    '12:00:00 [warn] token: Bearer SECRET_SCHEME_TOKEN',
+  ].join('\n'));
+  for (const secret of [
+    'SECRET_BEARER', 'SECRET_MUSIC', 'SECRET_CSRF', 'SECRET_QKEY', 'SECRET_SID',
+    'SECRET_RAW_MUSIC', 'SECRET_RAW_CSRF', 'SECRET_RAW_QKEY', 'SECRET_RAW_UIN', 'SECRET_RAW_SKEY',
+    'SECRET_RAW_PSKEY', 'SECRET_RAW_UNION', 'SECRET_RAW_WXUIN', 'SECRET_SCHEME_TOKEN',
+  ]) {
+    assert.ok(!timestamped.includes(secret), '带时间戳日志不应泄漏 ' + secret);
+  }
+  assert.ok(timestamped.includes('诊断 raw'), '非敏感文本应保留');
+
   const dir = mkdtempSync(path.join(tmpdir(), 'lx-p1p2-log-'));
   try {
     const file = path.join(dir, 'probe.log');
@@ -228,6 +251,34 @@ test('P2-4 探针日志脱敏与轮转：敏感字段隐藏、保留诊断信息
     assert.ok(statSync(hugeFile).size <= 120, '单行超限会被截断到上限');
     const huge = readFileSync(hugeFile, 'utf8');
     assert.ok(huge.includes('x'), '保留诊断内容');
+
+    // 真实 console.warn/log（带时间戳）写入 YPM_PROBE_LOG 的集成回归
+    const probeLog = path.join(dir, 'ypm-probe-integration.log');
+    const moduleUrl = pathToFileURL(path.join(root, 'console', 'probe-log.mjs')).href;
+    const script = `import { createProbeLogger } from ${JSON.stringify(moduleUrl)};
+const { log } = createProbeLogger(process.env.YPM_PROBE_LOG);
+console.warn('Authorization: Bearer SECRET_BEARER');
+console.warn('Cookie: MUSIC_U=SECRET_HEADER_COOKIE; __csrf=SECRET_HEADER_CSRF');
+console.warn('Set-Cookie: sid=SECRET_HEADER_SID; Path=/; HttpOnly');
+console.log('raw MUSIC_U=SECRET_RAW1; __csrf=SECRET_RAW2; qqmusic_key=SECRET_RAW3; uin=SECRET_RAW4; skey=SECRET_RAW5; p_skey=SECRET_RAW6; psrf_qqunionid=SECRET_RAW7; wxuin=SECRET_RAW8');
+log('状态：保留普通诊断 Authorization: Bearer SECRET_LOG_BEARER; Cookie: MUSIC_U=SECRET_LOG_COOKIE; __csrf=SECRET_LOG_CSRF');
+`;
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      env: { ...process.env, YPM_PROBE_LOG: probeLog },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+    const integrated = readFileSync(probeLog, 'utf8');
+    assert.match(integrated, /^\d{2}:\d{2}:\d{2} \[warn\] /m, '日志应带真实时间戳与级别');
+    for (const secret of [
+      'SECRET_BEARER', 'SECRET_HEADER_COOKIE', 'SECRET_HEADER_CSRF', 'SECRET_HEADER_SID',
+      'SECRET_RAW1', 'SECRET_RAW2', 'SECRET_RAW3', 'SECRET_RAW4', 'SECRET_RAW5', 'SECRET_RAW6', 'SECRET_RAW7', 'SECRET_RAW8',
+      'SECRET_LOG_BEARER', 'SECRET_LOG_COOKIE', 'SECRET_LOG_CSRF',
+    ]) {
+      assert.ok(!integrated.includes(secret), '真实探针日志不应泄漏 ' + secret);
+    }
+    assert.ok(integrated.includes('状态：保留普通诊断'), '非敏感诊断文本应保留');
+    assert.ok(integrated.includes('[REDACTED]'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
