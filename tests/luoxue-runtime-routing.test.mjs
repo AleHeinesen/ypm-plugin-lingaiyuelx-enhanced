@@ -61,26 +61,26 @@ function makeScript(name, body) {
     `globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] } } });`;
 }
 
-test('player runtime races sources in concurrent waves and promotes winning multiBackend source', async () => {
+test('player runtime races sources, cools hard TLS/503/timeout errors immediately, and persists stats across restarts', async () => {
   storage.clear();
   files.clear();
-  luoxue.resetRuntimeRouteStats();
+  luoxue.resetRuntimeRouteStats({ clearDisk: true });
 
   const slowTimeoutScript = makeScript('SlowHang', `
     return new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 400));
   `);
-  const slowFailScript = makeScript('SlowFail', `
-    return new Promise((_, reject) => setTimeout(() => reject(new Error('upstream 503')), 300));
+  const tlsExpiredScript = makeScript('TlsDead', `
+    return new Promise((_, reject) => setTimeout(() => reject(new Error('tls: x509: certificate has expired')), 200));
   `);
   const fastWinnerScript = makeScript('FastWinner', `
     return Promise.resolve('https://cdn.example/fast-320.mp3');
   `);
 
   files.set('luoxue/scripts.json', JSON.stringify({
-    order: ['SlowHang', 'SlowFail', 'FastWinner'],
+    order: ['SlowHang', 'TlsDead', 'FastWinner'],
     scripts: [
       { name: 'SlowHang', source: slowTimeoutScript, enabled: true, importedAt: 1 },
-      { name: 'SlowFail', source: slowFailScript, enabled: true, importedAt: 2 },
+      { name: 'TlsDead', source: tlsExpiredScript, enabled: true, importedAt: 2 },
       { name: 'FastWinner', source: fastWinnerScript, enabled: true, importedAt: 3 },
     ],
   }));
@@ -99,28 +99,37 @@ test('player runtime races sources in concurrent waves and promotes winning mult
   assert.equal(hit.from, 'FastWinner');
   assert.ok(elapsed < 280, `expected fast concurrent hit (<280ms), took ${elapsed}ms`);
 
-  // Wait for the losing wave members to finish settling and record their runtime failures.
+  // Wait for losing wave members to finish settling and persist their failures.
   await new Promise((r) => setTimeout(r, 450));
 
-  const prioritized = luoxue.prioritizeRuntimeEntries(
-    [
-      { script: { name: 'SlowHang' }, type: '320k' },
-      { script: { name: 'SlowFail' }, type: '320k' },
-      { script: { name: 'FastWinner' }, type: '320k' },
-    ],
-    'tx',
-    '320k',
-    { playerRuntime: true },
-  );
+  assert.ok(files.get('luoxue/runtime-route-stats.json'), 'expected runtime route stats to be persisted to disk');
 
-  assert.equal(prioritized.hasRecentWinner, true);
-  assert.equal(prioritized.active[0].script.name, 'FastWinner');
-  assert.deepEqual(prioritized.cooled.map((e) => e.script.name), ['SlowHang']);
+  // Simulate an app restart: wipe in-memory map but keep disk file intact.
+  luoxue.resetRuntimeRouteStats({ clearDisk: false });
+
+  // Even days later (after cooldowns expire), FastWinner remains promoted with no TTL wipe.
+  const entries = [
+    { script: { name: 'SlowHang' }, type: '320k' },
+    { script: { name: 'TlsDead' }, type: '320k' },
+    { script: { name: 'FastWinner' }, type: '320k' },
+  ];
+  const immediate = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', { playerRuntime: true });
+  assert.equal(immediate.hasRecentWinner, true);
+  assert.equal(immediate.active[0].script.name, 'FastWinner');
+  assert.deepEqual(immediate.cooled.map((e) => e.script.name).sort(), ['SlowHang', 'TlsDead']);
+
+  const daysLater = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', {
+    playerRuntime: true,
+    now: Date.now() + 7 * 24 * 60 * 60 * 1000,
+  });
+  assert.equal(daysLater.hasRecentWinner, true);
+  assert.equal(daysLater.active[0].script.name, 'FastWinner');
+  assert.equal(daysLater.cooled.length, 0);
 });
 
-test('prioritizeRuntimeEntries falls back to cooled sources if every candidate is cooled', () => {
-  luoxue.resetRuntimeRouteStats();
-  // Verify default ordering when no stats exist.
+test('prioritizeRuntimeEntries preserves original order when no persisted stats exist', () => {
+  files.clear();
+  luoxue.resetRuntimeRouteStats({ clearDisk: true });
   const res = luoxue.prioritizeRuntimeEntries(
     [
       { script: { name: 'A' }, type: '320k' },
