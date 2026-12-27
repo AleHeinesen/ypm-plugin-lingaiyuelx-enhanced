@@ -299,10 +299,11 @@ export function playlist(value = {}, options = {}) {
     mine,
     saved: opts.saved ?? value.saved === true,
     fixed,
-    // QQ Music's cloud playlist-list reorder RPC (music.musicasset.PlaylistSeqCtrl.SeqPlaylist)
-    // does not yet have a verified public payload schema; disable cloud reorder UI for QQ playlists.
-    canReorder: false,
   };
+  // Official QQ Music Mac client's QMFolderOrderCgi (music.musicasset.PlaylistSeqCtrl.SeqPlaylist)
+  // only syncs created playlists (folder_type == 1) to the cloud; collected playlists have no
+  // cloud arbitrary-order RPC, so keep reorder UI disabled for non-created QQ playlists.
+  if (!mine) result.canReorder = false;
   const cover = value.cover;
   if (cover && typeof cover === "object") {
     const small = pickUrl(cover.small_url || cover.default_url);
