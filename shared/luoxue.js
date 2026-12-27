@@ -75,78 +75,97 @@ export function setJobInvocationStorageForTest(storage) {
 const MAX_SCRIPTS = 50;
 /** 单次取址超时（毫秒）；慢但会成功的源实测需 ~8s，放宽到 9s（仍受总 deadline 限制），避免 5s 截断慢成功 */
 const TIMEOUT = 9000;
-const PLAYER_SOURCE_TIMEOUT = 3500;
-/** 播放器运行时小并发竞速批大小：同批并发探测，首个达标即刻返回 */
-const PLAYER_RACE_CONCURRENCY = 3;
-/** 运行期动态路由记忆（持久化在 luoxue/runtime-route-stats.json，跨重启保留，不自动删除） */
-const RUNTIME_STATS_FILE = 'luoxue/runtime-route-stats.json';
-const RUNTIME_COOLDOWN_MS = 5 * 60 * 1000;
-const RUNTIME_MAX_COOLDOWN_MS = 30 * 60 * 1000;
+const PLAYER_SOURCE_TIMEOUT = 3000;
+const PLAYER_MULTIBACKEND_TIMEOUT = 5500;
+/** 播放器运行时滑动并发池上限：空出槽位立即补位，不再被慢源卡批次 */
+const PLAYER_POOL_CONCURRENCY = 4;
+/** 运行期动态路由记忆（持久化到插件 storage 缓存，不修改 health.json） */
+const RUNTIME_STATS_KEY = 'runtimeRouteStats';
+const RUNTIME_STATS_LIMIT = 120;
+const RUNTIME_HIT_TTL_MS = 2 * 60 * 60 * 1000;
+const RUNTIME_COOLDOWN_MS = 3 * 60 * 1000;
+const RUNTIME_MAX_COOLDOWN_MS = 10 * 60 * 1000;
 const RUNTIME_DEMOTE_MS = 5 * 60 * 1000;
-const HARD_FAILURE_RE = /超时|timed?\s*out|aborted|x509|certificate|tls|ssl|no such host|lookup|econnrefused|econnreset|eof|network|网络请求失败|上游服务异常|upstream\s+http\s*5\d\d|\b50[0234]\b/i;
 const runtimeRouteStats = new Map();
-let runtimeStatsHydrated = false;
-
-function isHardFailureError(message) {
-  return HARD_FAILURE_RE.test(String(message || ''));
-}
+let runtimeStatsLoaded = false;
 
 function runtimeRouteKey(scriptName, source, tier) {
   return `${String(scriptName || '')}\u0000${String(source || '')}\u0000${String(tier || '')}`;
 }
 
-function hydrateRuntimeRouteStats() {
-  if (runtimeStatsHydrated) return;
-  runtimeStatsHydrated = true;
-  const files = filesApi();
-  if (!files) return;
+function hydrateRuntimeRouteStats(now = Date.now()) {
+  if (runtimeStatsLoaded) return;
+  runtimeStatsLoaded = true;
   try {
-    const raw = files.readText(RUNTIME_STATS_FILE);
-    if (!raw || !raw.trim()) return;
-    const parsed = JSON.parse(raw);
-    const entries = parsed && typeof parsed === 'object' ? parsed.entries : null;
-    if (!entries || typeof entries !== 'object') return;
-    for (const [key, stat] of Object.entries(entries)) {
-      if (!stat || typeof stat !== 'object') continue;
+    const saved = store.get(RUNTIME_STATS_KEY);
+    if (!saved || typeof saved !== 'object') return;
+    for (const [key, value] of Object.entries(saved)) {
+      if (!value || typeof value !== 'object') continue;
+      const lastHitAt = Number(value.lastHitAt) || 0;
+      const cooldownUntil = Math.min(Number(value.cooldownUntil) || 0, now + RUNTIME_MAX_COOLDOWN_MS);
+      const demoteUntil = Math.min(Number(value.demoteUntil) || 0, now + RUNTIME_DEMOTE_MS);
+      const hitFresh = lastHitAt > 0 && now - lastHitAt < RUNTIME_HIT_TTL_MS;
+      if (!hitFresh && cooldownUntil <= now && demoteUntil <= now) continue;
       runtimeRouteStats.set(key, {
-        lastHitAt: Number(stat.lastHitAt) || 0,
-        lastElapsedMs: Number(stat.lastElapsedMs) || 0,
-        failStreak: Number(stat.failStreak) || 0,
-        belowStreak: Number(stat.belowStreak) || 0,
-        cooldownUntil: Number(stat.cooldownUntil) || 0,
-        demoteUntil: Number(stat.demoteUntil) || 0,
+        lastHitAt: hitFresh ? lastHitAt : 0,
+        lastElapsedMs: Math.max(1, Number(value.lastElapsedMs) || 1),
+        failStreak: cooldownUntil > now ? Math.max(0, Number(value.failStreak) || 0) : 0,
+        belowStreak: demoteUntil > now ? Math.max(0, Number(value.belowStreak) || 0) : 0,
+        cooldownUntil: cooldownUntil > now ? cooldownUntil : 0,
+        demoteUntil: demoteUntil > now ? demoteUntil : 0,
       });
     }
-  } catch (_) { /* ignore corrupted cache file */ }
+  } catch (_) { /* 缓存损坏时按空表处理 */ }
 }
 
-function persistRuntimeRouteStats() {
-  const files = filesApi();
-  if (!files) return;
+function persistRuntimeRouteStats(now = Date.now()) {
   try {
-    const entries = {};
+    const entries = [];
     for (const [key, stat] of runtimeRouteStats.entries()) {
-      entries[key] = stat;
+      const hitFresh = stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS;
+      const cooled = stat.cooldownUntil > now;
+      const demoted = stat.demoteUntil > now;
+      if (!hitFresh && !cooled && !demoted) {
+        runtimeRouteStats.delete(key);
+        continue;
+      }
+      const freshness = Math.max(stat.lastHitAt || 0, stat.cooldownUntil || 0, stat.demoteUntil || 0);
+      entries.push([key, stat, freshness]);
     }
-    files.write(RUNTIME_STATS_FILE, JSON.stringify({ version: 1, entries }));
-  } catch (_) { /* persistence failure must not break playback */ }
+    entries.sort((a, b) => b[2] - a[2]);
+    const trimmed = entries.slice(0, RUNTIME_STATS_LIMIT);
+    const out = {};
+    for (const [key, stat] of trimmed) out[key] = stat;
+    store.set(RUNTIME_STATS_KEY, out);
+  } catch (_) { /* 忽略持久化写入失败 */ }
 }
 
-export function resetRuntimeRouteStats({ clearDisk = false } = {}) {
+export function resetRuntimeRouteStats() {
   runtimeRouteStats.clear();
-  runtimeStatsHydrated = false;
-  if (clearDisk) {
-    const files = filesApi();
-    try {
-      if (files) files.write(RUNTIME_STATS_FILE, JSON.stringify({ version: 1, entries: {} }));
-    } catch (_) { /* ignore */ }
-  }
+  runtimeStatsLoaded = true;
+  try { store.remove(RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+}
+
+export function reloadRuntimeRouteStatsForTest() {
+  runtimeRouteStats.clear();
+  runtimeStatsLoaded = false;
+}
+
+/**
+ * Hard transport/infrastructure failures (timeout, TLS/x509 cert errors, DNS lookup failure,
+ * connection refused/reset/EOF, HTTP 5xx, upstream outage) should cool down on the first hit.
+ * Per-song misses (track not found / 404 / 25s preview) still require consecutive failures.
+ */
+export function isHardRuntimeError(message) {
+  const text = String(message || '');
+  if (!text) return false;
+  return /超时|timed?\s*out|aborted|x509|certificate|tls:|ssl|no such host|enotfound|eai_again|dns|connection refused|econnrefused|econnreset|ehostunreach|enetunreach|broken pipe|socket hang up|\beof\b|fetch failed|http\s*50[0234]|状态\s*50[0234]|上游服务异常|网络请求失败/i.test(text);
 }
 
 function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
-  hydrateRuntimeRouteStats();
-  const key = runtimeRouteKey(scriptName, source, tier);
   const now = Date.now();
+  hydrateRuntimeRouteStats(now);
+  const key = runtimeRouteKey(scriptName, source, tier);
   const prev = runtimeRouteStats.get(key) || {};
   runtimeRouteStats.set(key, {
     ...prev,
@@ -157,13 +176,13 @@ function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
     cooldownUntil: 0,
     demoteUntil: 0,
   });
-  persistRuntimeRouteStats();
+  persistRuntimeRouteStats(now);
 }
 
-function recordRuntimeFailure(scriptName, source, tier, { immediateCool = false, isBelow = false } = {}) {
-  hydrateRuntimeRouteStats();
-  const key = runtimeRouteKey(scriptName, source, tier);
+function recordRuntimeFailure(scriptName, source, tier, { isHard = false, isBelow = false } = {}) {
   const now = Date.now();
+  hydrateRuntimeRouteStats(now);
+  const key = runtimeRouteKey(scriptName, source, tier);
   const prev = runtimeRouteStats.get(key) || {};
   if (isBelow) {
     const belowStreak = (prev.belowStreak || 0) + 1;
@@ -172,32 +191,32 @@ function recordRuntimeFailure(scriptName, source, tier, { immediateCool = false,
       belowStreak,
       demoteUntil: belowStreak >= 2 ? now + RUNTIME_DEMOTE_MS : (prev.demoteUntil || 0),
     });
-    persistRuntimeRouteStats();
+    if (belowStreak >= 2) persistRuntimeRouteStats(now);
     return;
   }
   const failStreak = (prev.failStreak || 0) + 1;
-  const shouldCool = immediateCool || failStreak >= 2;
+  const shouldCool = isHard || failStreak >= 2;
   const backoff = Math.min(RUNTIME_MAX_COOLDOWN_MS, RUNTIME_COOLDOWN_MS * Math.pow(2, Math.max(0, failStreak - 1)));
   runtimeRouteStats.set(key, {
     ...prev,
     failStreak,
     cooldownUntil: shouldCool ? now + backoff : (prev.cooldownUntil || 0),
   });
-  persistRuntimeRouteStats();
+  if (shouldCool) persistRuntimeRouteStats(now);
 }
 
 /**
- * Prioritize candidates using persisted runtime performance:
- * 1) Known working sources promoted first, fastest first (persisted across restarts without expiry).
+ * Prioritize candidates using persisted + live session performance:
+ * 1) Recently successful sources (within 2h) promoted first, fastest first (even multiBackend).
  * 2) Normal unproven sources in their original routing-table order.
  * 3) Demoted sources (repeatedly returned lower bitrate than requested).
- * 4) Cooled sources (timed out, TLS/DNS/5xx hard errors, or consecutive failures) skipped unless all sources are cooled.
+ * 4) Cooled sources (hard errors or consecutive failures) skipped unless all sources are cooled.
  */
 export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime = true, now = Date.now() } = {}) {
   if (!playerRuntime || !Array.isArray(entries) || entries.length <= 1) {
     return { active: Array.isArray(entries) ? entries : [], cooled: [], hasRecentWinner: false };
   }
-  hydrateRuntimeRouteStats();
+  hydrateRuntimeRouteStats(now);
   const recentWinners = [];
   const normal = [];
   const demoted = [];
@@ -213,7 +232,7 @@ export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime 
       demoted.push(entry);
       continue;
     }
-    if (stat && stat.lastHitAt > 0) {
+    if (stat && stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS) {
       recentWinners.push({ entry, elapsed: stat.lastElapsedMs || 99999, hitAt: stat.lastHitAt });
       continue;
     }
@@ -5691,7 +5710,9 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const qNote = pickedType && pickedType !== targetQuality
       ? '请求 ' + reqLabel + ' → 取 ' + qualityLabel(pickedType)
       : reqLabel;
-    const perSourceTimeout = playerRuntime ? PLAYER_SOURCE_TIMEOUT : TIMEOUT;
+    const perSourceTimeout = playerRuntime
+      ? (script.multiBackend ? PLAYER_MULTIBACKEND_TIMEOUT : PLAYER_SOURCE_TIMEOUT)
+      : TIMEOUT;
     console.warn('[luoxue] ' + (options.concurrent ? '并发尝试「' : '顺序尝试「') + script.name + '」(' + effectiveSource + ' · ' + qNote +
       (phaseNote ? ' · ' + phaseNote : '') + ')');
     let url;
@@ -5740,7 +5761,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         try { controller.abort(e); } catch (_) { /* 已放弃 */ }
       }
       lastErrorText = message;
-      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { immediateCool: isHardFailureError(message) });
+      const isHard = isHardRuntimeError(message);
+      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { isHard });
       console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
       logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
@@ -5768,7 +5790,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (parentSignal && parentSignal.aborted) return { status: 'cancelled' };
     if (!probe.ok) {
       lastErrorText = probe.error;
-      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { immediateCool: isHardFailureError(probe.error) });
+      const isHard = isHardRuntimeError(probe.error);
+      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { isHard });
       console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
         probe.error + '，尝试下一个音源');
       logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
@@ -5843,61 +5866,67 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const runCandidates = async (entries, targetQuality, phaseNote = '', options = {}) => {
     const { active, cooled, hasRecentWinner } = prioritizeRuntimeEntries(entries, source, targetQuality, { playerRuntime });
     if (cooled.length) {
-      console.warn('[luoxue] 运行期冷却跳过 ' + cooled.length + ' 个超时/失败源（' +
+      console.warn('[luoxue] 运行期冷却跳过 ' + cooled.length + ' 个故障/超时源（' +
         cooled.map((e) => e.script.name).join('、') + '）');
     }
-    if (!playerRuntime || active.length <= 1) {
-      for (const entry of active) {
+    const queue = active;
+    if (!queue.length) return null;
+    if (!playerRuntime || queue.length === 1) {
+      for (const entry of queue) {
         if (isCancelled() || deadline - Date.now() < 1000) break;
         const result = await attemptEntry(entry, targetQuality, phaseNote, options);
         if (result.status === 'hit') return result.hit;
       }
       return null;
     }
-    let idx = 0;
-    while (idx < active.length) {
-      if (isCancelled() || deadline - Date.now() < 1000) break;
-      const waveSize = (idx === 0 && hasRecentWinner) ? 2 : PLAYER_RACE_CONCURRENCY;
-      const batch = [];
-      while (idx < active.length && batch.length < waveSize) {
-        const entry = active[idx++];
-        batch.push(entry);
-      }
-      if (!batch.length) continue;
-      if (batch.length === 1) {
-        const result = await attemptEntry(batch[0], targetQuality, phaseNote, options);
-        if (result.status === 'hit') return result.hit;
-        continue;
-      }
-      const winner = await new Promise((resolve) => {
-        let pending = batch.length;
-        let settled = false;
-        for (const entry of batch) {
+    return new Promise((resolve) => {
+      let nextIdx = 0;
+      let inFlight = 0;
+      let settled = false;
+      // When a proven recent winner exists, start with a tighter 2-slot launch to avoid
+      // unnecessary traffic; if any misses, expand immediately to full pool concurrency.
+      let maxSlots = hasRecentWinner ? 2 : PLAYER_POOL_CONCURRENCY;
+
+      const finish = (hit) => {
+        if (settled) return;
+        settled = true;
+        resolve(hit);
+      };
+
+      const pump = () => {
+        if (settled) return;
+        while (inFlight < maxSlots && nextIdx < queue.length) {
+          if (isCancelled() || deadline - Date.now() < 1000) {
+            nextIdx = queue.length;
+            break;
+          }
+          const entry = queue[nextIdx++];
+          inFlight++;
           attemptEntry(entry, targetQuality, phaseNote, { ...options, concurrent: true })
             .then((result) => {
-              if (!settled && result && result.status === 'hit') {
-                settled = true;
-                resolve(result.hit);
+              inFlight--;
+              if (settled) return;
+              if (result && result.status === 'hit') {
+                finish(result.hit);
                 return;
               }
-              pending--;
-              if (!settled && pending === 0) {
-                settled = true;
-                resolve(null);
-              }
+              maxSlots = PLAYER_POOL_CONCURRENCY;
+              pump();
             })
             .catch(() => {
-              pending--;
-              if (!settled && pending === 0) {
-                settled = true;
-                resolve(null);
-              }
+              inFlight--;
+              if (settled) return;
+              maxSlots = PLAYER_POOL_CONCURRENCY;
+              pump();
             });
         }
-      });
-      if (winner) return winner;
-    }
-    return null;
+        if (inFlight === 0 && (nextIdx >= queue.length || deadline - Date.now() < 1000)) {
+          finish(null);
+        }
+      };
+
+      pump();
+    });
   };
 
   const runCrossFallback = async (script, nativeReason = '') => {
