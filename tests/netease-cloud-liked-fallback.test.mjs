@@ -1,11 +1,11 @@
 // 网易云云盘歌曲红心业务 400 回退喜欢歌单测试（离线 mock）。
 // 运行：node --test tests/netease-cloud-liked-fallback.test.mjs
-import test, { after } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credSet } from '../shared/credential-store.js';
 import * as accounts from '../shared/accounts.js';
 import { applyActiveNeteaseSession } from '../providers/netease/client.js';
-import { switchAccount, like } from '../providers/netease/api.js';
+import { switchAccount, like, addToPlaylist } from '../providers/netease/api.js';
 
 const storage = new Map();
 const files = new Map();
@@ -184,10 +184,14 @@ const assertCacheCleared = () => {
   assert.ok(invalidated.includes('library'), '应失效 library');
 };
 
-let failed = false;
-async function runCase(name, fn) {
+const assertPlaylistCacheInvalidated = (pid = '555') => {
+  assert.ok(invalidated.includes(`playlist/${pid}`), '应失效 playlist/' + pid);
+  assert.ok(invalidated.includes('library/playlists'), '应失效 library/playlists');
+};
+
+function runCase(name, fn) {
   test(name, async () => {
-    try { await fn(); } catch (e) { failed = true; throw e; }
+    await fn();
   });
 }
 
@@ -200,6 +204,7 @@ await runCase('云盘曲业务 400 回退喜欢歌单：add/del 单曲写入、�
   assert.equal(storage.get('p:netease:likedIds'), undefined);
   assert.equal(storage.get('p:netease:likedAt'), undefined);
   assertCacheCleared();
+  assertPlaylistCacheInvalidated();
   assert.ok(env.paths().includes('/api/user/playlist'), '应取得当前账号喜欢歌单 ID');
   const detailCountAfterAdd = env.detailCalls;
   assert.equal(detailCountAfterAdd, 2, '写前校验 + 写后读回');
@@ -314,8 +319,9 @@ await runCase('写后读回始终不一致：只写一次、退避后再确认�
   assert.ok(elapsed >= 1000, '应等待退避后再回读，实际 ' + elapsed + 'ms');
   assert.equal(env.writes.length, 1, '不得重复写入');
   assert.equal(env.detailCalls, 3, '写前校验 + 立即回读 + 退避后回读');
-  assert.deepEqual(storage.get('p:netease:likedIds'), ['888'], '失败不应清缓存');
-  assert.equal(storage.get('p:netease:likedAt'), 1700000000000, '失败不应清 likedAt');
+  // 写入请求已经成功，远端可能已生效：确认失败也必须让喜欢/歌单/宿主缓存失效。
+  assertCacheCleared();
+  assertPlaylistCacheInvalidated();
 });
 
 await runCase('写后短时间未一致但退避后一致：回读确认成功并清缓存', async () => {
@@ -399,6 +405,94 @@ await runCase('切号发生在写入后回读在途：报错且不污染新账�
   assert.equal(storage.get('p:netease:likedAt'), 1700000000000);
 });
 
-after(() => {
-  setImmediate(() => process.exit(failed ? 1 : 0));
+await runCase('写成功后回读抛出网络异常：缓存仍失效且下一次重试可成功', async () => {
+  reset('100');
+  let failReadback = true;
+  const env = fixture({
+    onDetail: (call, e) => {
+      if (e.wrote && failReadback) {
+        failReadback = false;
+        throw new Error('readback network down');
+      }
+      return undefined;
+    },
+  });
+  setLikedCache();
+  await assert.rejects(
+    () => like({ id: '765', on: true }),
+    (e) => e.code === 'failed' && e.retryable === true,
+  );
+  assert.equal(env.writes.length, 1);
+  assertCacheCleared();
+  assertPlaylistCacheInvalidated();
+
+  // 下一次重试不受上次失败影响：可继续写入并确认。
+  setLikedCache();
+  await like({ id: '765', on: false });
+  assert.equal(env.writes.length, 2);
+  assert.deepEqual(env.writes[1], ['del', '555', '["765"]', 'true']);
+  assert.equal(env.present, false);
+  assertCacheCleared();
+  assertPlaylistCacheInvalidated();
+});
+
+await runCase('写后 1200ms 退避等待期间切号：不再回读旧账号、不污染新账号缓存', async () => {
+  reset('100');
+  let scheduled = false;
+  const env = fixture({
+    onDetail: (call, e) => {
+      if (e.wrote && !scheduled) {
+        scheduled = true;
+        setTimeout(() => {
+          switchAccount('200');
+          setLikedCache();
+        }, 30);
+        // 立即回读返回旧状态，触发退避等待。
+        return {
+          code: 200,
+          playlist: { id: 555, specialType: 5, creator: { userId: 100 }, trackIds: [] },
+        };
+      }
+      return undefined;
+    },
+  });
+  const started = Date.now();
+  await assert.rejects(() => like({ id: '765', on: true }), (e) => e.code === 'signIn');
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 1000, '应经历退避等待，实际 ' + elapsed + 'ms');
+  assert.equal(env.writes.length, 1);
+  assert.equal(env.detailCalls, 2, '写前校验 + 立即回读；切号后不应再回读');
+  assert.deepEqual(storage.get('p:netease:likedIds'), ['888']);
+  assert.equal(storage.get('p:netease:likedAt'), 1700000000000);
+});
+
+await runCase('云盘回退写入与歌单增删共用同一串行队列', async () => {
+  reset('100');
+  const gate = deferred();
+  let firstWriteStarted = false;
+  const env = fixture({
+    onWrite: async (call) => {
+      if (!firstWriteStarted && call.data.trackIds === '["765"]') {
+        firstWriteStarted = true;
+        await gate.promise;
+      }
+      return undefined;
+    },
+  });
+  const likePromise = like({ id: '765', on: true });
+  for (let i = 0; i < 100 && !firstWriteStarted; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(firstWriteStarted, true, '云盘回退写入应已开始');
+  const addPromise = addToPlaylist({ id: '555', trackIds: ['999'] });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(env.writes.length, 1, '同一 orderKey 的第二个写入必须排队等待');
+  gate.resolve();
+  await Promise.all([likePromise, addPromise]);
+  const writes = calls.filter((c) => c.path === '/api/playlist/manipulate/tracks')
+    .map((c) => [c.data.op, c.data.pid, c.data.trackIds, c.data.imme]);
+  assert.deepEqual(writes, [
+    ['add', '555', '["765"]', 'true'],
+    ['add', '555', '["999"]', 'true'],
+  ]);
 });
