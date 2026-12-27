@@ -299,6 +299,9 @@ export function playlist(value = {}, options = {}) {
     mine,
     saved: opts.saved ?? value.saved === true,
     fixed,
+    // QQ Music's cloud playlist-list reorder RPC (music.musicasset.PlaylistSeqCtrl.SeqPlaylist)
+    // does not yet have a verified public payload schema; disable cloud reorder UI for QQ playlists.
+    canReorder: false,
   };
   const cover = value.cover;
   if (cover && typeof cover === "object") {
