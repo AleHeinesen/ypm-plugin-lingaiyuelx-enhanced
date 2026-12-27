@@ -22,6 +22,7 @@ import * as nodeVm from 'node:vm';
 import { installAsyncLocalStorage } from '../shared/async-context.js';
 import { installVmModule } from '../shared/realm-context.js';
 import { validateEvaluationBackends } from './backends.mjs';
+import { downloadRemoteText, validateRemoteUrlStatic } from '../shared/url-safety.js';
 
 // 控制台（Node 18+ 通用）静态注入 ALS；不依赖 Node 20.16+ 才有的动态内置模块 API。
 installAsyncLocalStorage(AsyncLocalStorage);
@@ -356,10 +357,10 @@ export function normalizeCustomRepo(input = {}) {
   if (/^[\w.-]+\/[\w.-]+(?:\.git)?$/i.test(raw)) raw = 'https://github.com/' + raw;
   let parsed;
   try {
+    validateRemoteUrlStatic(raw);
     parsed = new URL(raw);
-    if (!/^https?:$/i.test(parsed.protocol)) throw new Error('protocol');
-  } catch (_) {
-    throw new Error('地址必须是 http(s) 的 GitHub 仓库、文件链接或脚本直链');
+  } catch (e) {
+    throw new Error('地址必须是 https 的公开 GitHub 仓库、文件链接或脚本直链：' + (e && e.message ? e.message : '地址无效'));
   }
   const host = parsed.hostname.toLowerCase();
   let slug = '';
@@ -804,22 +805,12 @@ async function runPool(items, limit, worker) {
 }
 
 async function fetchText(url, timeout = FETCH_TIMEOUT) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeout);
-  try {
-    const res = await fetch(url, {
-      redirect: 'follow',
-      headers: { 'User-Agent': UA, Accept: '*/*' },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return await res.text();
-  } catch (e) {
-    if (controller.signal.aborted) throw new Error('请求超时');
-    throw e;
-  } finally {
-    clearTimeout(timer);
-  }
+  const downloaded = await downloadRemoteText(url, {
+    timeoutMs: timeout,
+    maxBytes: MAX_SCRIPT_SIZE,
+    headers: { 'User-Agent': UA, Accept: '*/*' },
+  });
+  return downloaded.text;
 }
 
 function looksLikeMarkup(bytes) {
