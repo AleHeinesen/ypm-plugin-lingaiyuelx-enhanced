@@ -102,7 +102,7 @@ const originalWarn = console.warn;
 console.warn = () => {};
 test.after(() => { console.warn = originalWarn; });
 
-const { stream } = await import('../index.js');
+const { stream, shouldFallbackToLuoxue } = await import('../index.js');
 const { importScript, clearScripts, setSourceBackendPolicy, listSourceBackends } = await import('../shared/luoxue.js');
 
 function lit(text) { return `_d("${Array.from(String(text)).map((ch) => ch.charCodeAt(0)).join(',')}")`; }
@@ -160,6 +160,7 @@ function installFetch() {
       neteaseStreamCalls++;
       const step = officialPlan.length ? officialPlan.shift() : 'unavailable';
       if (step === 'signIn') return encJson(401, { code: 401 });
+      if (step === 'failed') return encJson(500, { code: 500 });
       const data = step === 'success'
         ? [{ url: 'https://cdn.example.test/official.flac', type: 'flac', level: 'exhigh', br: 320000 }]
         : [{}];
@@ -314,4 +315,164 @@ test('live 重试不绕过用户手动 enabled=false 后端；预取失败不升
   const badAfter = listSourceBackends('预取统计源').backends.find((b) => b.key === badKey);
   assert.equal(badAfter.fail, 1, 'live 失败才累计 fail');
   assert.equal(badAfter.routes.wy['320k'].fail, 1);
+});
+
+test('P1-1 shouldFallbackToLuoxue 矩阵：失败类型 × fallback 开关 × 洛雪源可用性', () => {
+  const cases = [
+    { label: 'failed', err: { code: 'failed', message: '取址失败' }, eligible: true },
+    { label: 'unavailable', err: { code: 'unavailable', message: '不可用' }, eligible: true },
+    { label: 'timeout', err: { code: 'timeout', message: '超时' }, eligible: true },
+    { label: 'network', err: { code: 'network', message: '网络错误' }, eligible: true },
+    { label: 'NETWORK 大写归一', err: { code: 'NETWORK', message: '网络错误' }, eligible: true },
+    { label: 'FAILED 大写归一', err: { code: 'FAILED', message: '失败' }, eligible: true },
+    { label: 'signIn', err: { code: 'signIn', message: '需要登录' }, eligible: true },
+    { label: 'SIGNIN 大写归一', err: { code: 'SIGNIN', message: '需要登录' }, eligible: true },
+    { label: 'HTTP 5xx', err: { code: 'weird', status: 503, message: '服务暂时不可用' }, eligible: true },
+    { label: '网络 cause', err: { code: 'weird', message: 'x', cause: { code: 'ECONNRESET' } }, eligible: true },
+    { label: 'unsupported', err: { code: 'unsupported', message: '不支持' }, eligible: false },
+    { label: '取消码 cancelled', err: { code: 'cancelled', message: '已取消' }, eligible: false },
+    { label: 'AbortError 取消', err: Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }), eligible: false },
+    { label: 'CanceledError', err: Object.assign(new Error('canceled'), { name: 'CanceledError' }), eligible: false },
+    { label: 'cancelled 标记的 failed', err: { code: 'failed', cancelled: true, message: 'x' }, eligible: false },
+  ];
+  for (const c of cases) {
+    const beforeCode = c.err.code;
+    for (const fallbackOn of [true, false]) {
+      for (const hasSource of [true, false]) {
+        const expected = c.eligible && fallbackOn && hasSource;
+        assert.equal(
+          shouldFallbackToLuoxue(c.err, { enabled: fallbackOn, hasSource }),
+          expected,
+          c.label + ' fallback=' + fallbackOn + ' source=' + hasSource,
+        );
+        assert.equal(c.err.code, beforeCode, '策略判断不得修改原错误对象码：' + c.label);
+      }
+    }
+  }
+  // 默认参数读取真实 host 设置与已加载洛雪源
+  resetState();
+  installFetch();
+  settings.fallback = 'true';
+  assert.equal(shouldFallbackToLuoxue({ code: 'failed' }), false, '无可用洛雪源不回落');
+  assert.equal(shouldFallbackToLuoxue({ code: 'unsupported' }, { enabled: true, hasSource: true }), false, 'unsupported 永不回落');
+});
+
+test('P1-1 官方 failed/signIn 在 fallback 开启且有洛雪源时回落成功且只取址一次', async () => {
+  for (const officialFailure of ['failed', 'signIn']) {
+    resetState();
+    installFetch();
+    settings.officialBridge = 'auto';
+    settings.fallback = 'true';
+    settings.sourceMode = 'manual';
+    settings.sourceName = '回落测试源';
+    const trackId = officialFailure === 'failed' ? 'netease:2001' : 'netease:2002';
+    currentTrack = trackId;
+    await importScript('回落测试源', makeSource('回落测试源', ['https://api.stream-retry.test/music/url']));
+    officialPlan = [officialFailure];
+    sourcePlan = ['success'];
+    sourceHits = 0;
+    neteaseStreamCalls = 0;
+    const hit = await stream({ id: trackId, quality: 'high' });
+    assert.equal(hit.url, 'https://cdn.example.test/source.flac', officialFailure + ' 应成功回落洛雪');
+    assert.equal(sourceHits, 1, officialFailure + ' 成功命中洛雪只取址一次');
+    assert.equal(neteaseStreamCalls, 1, officialFailure + ' 官方仅请求一次');
+    assert.equal(toasts.filter((m) => /无可用音源/.test(m)).length, 0);
+  }
+});
+
+test('P1-1 回落关闭/无洛雪源/洛雪失败：保留并抛出原官方错误码，不吞错误', async () => {
+  // fallback 开启 + 有源，但洛雪失败：原样抛官方失败码（预取路径避免 live 重试改变最终错误）
+  resetState();
+  installFetch();
+  settings.officialBridge = 'auto';
+  settings.fallback = 'true';
+  settings.sourceMode = 'manual';
+  settings.sourceName = '回落失败源';
+  currentTrack = 'netease:other';
+  await importScript('回落失败源', makeSource('回落失败源', ['https://api.stream-retry.test/music/url']));
+  officialPlan = ['failed'];
+  sourcePlan = ['fail'];
+  sourceHits = 0;
+  neteaseStreamCalls = 0;
+  await assert.rejects(stream({ id: 'netease:2003', quality: 'high' }), (err) => err && err.code === 'failed');
+  assert.equal(neteaseStreamCalls, 1);
+  assert.equal(sourceHits, 1, '有源且 fallback 开启时会尝试一次洛雪');
+
+  // fallback 关闭：不尝试洛雪，抛原错误
+  resetState();
+  installFetch();
+  settings.officialBridge = 'auto';
+  settings.fallback = 'false';
+  settings.sourceMode = 'manual';
+  settings.sourceName = '回落失败源';
+  currentTrack = 'netease:other';
+  await importScript('回落失败源', makeSource('回落失败源', ['https://api.stream-retry.test/music/url']));
+  officialPlan = ['failed'];
+  sourcePlan = ['success'];
+  sourceHits = 0;
+  await assert.rejects(stream({ id: 'netease:2004', quality: 'high' }), (err) => err && err.code === 'failed');
+  assert.equal(sourceHits, 0, 'fallback=false 不得走洛雪');
+
+  // fallback 开启但无洛雪源：不触发洛雪，保留原错误
+  resetState();
+  installFetch();
+  settings.officialBridge = 'auto';
+  settings.fallback = 'true';
+  currentTrack = 'netease:other';
+  officialPlan = ['failed'];
+  await assert.rejects(stream({ id: 'netease:2005', quality: 'high' }), (err) => err && err.code === 'failed');
+  assert.equal(toasts.filter((m) => /无可用音源/.test(m)).length, 0);
+
+  // 官方 signIn + 有源但洛雪失败：仍抛原官方 signIn 错误，不吞成通用失败
+  resetState();
+  installFetch();
+  settings.officialBridge = 'auto';
+  settings.fallback = 'true';
+  settings.sourceMode = 'manual';
+  settings.sourceName = '回落失败源';
+  currentTrack = 'netease:other';
+  await importScript('回落失败源', makeSource('回落失败源', ['https://api.stream-retry.test/music/url']));
+  officialPlan = ['signIn'];
+  sourcePlan = ['fail'];
+  sourceHits = 0;
+  await assert.rejects(stream({ id: 'netease:2008', quality: 'high' }), (err) => err && err.code === 'signIn');
+  assert.equal(sourceHits, 1, 'signIn 也应尝试一次洛雪失败后抛原错');
+});
+
+test('P2-3 显式点播时 player.current 缺失或抛错仍按 live 语义重试，不降级为预取', async () => {
+  const originalCurrent = globalThis.host.player.current;
+  try {
+    // 缺失 player.current
+    resetState();
+    installFetch();
+    settings.officialBridge = 'auto';
+    settings.fallback = 'false';
+    currentTrack = 'netease:2006';
+    globalThis.host.player.current = undefined;
+    officialPlan = ['unavailable', 'success'];
+    neteaseStreamCalls = 0;
+    const started = Date.now();
+    const hit = await stream({ id: 'netease:2006', quality: 'high' });
+    assert.equal(hit.url, 'https://cdn.example.test/official.flac');
+    assert.equal(neteaseStreamCalls, 2, 'player.current 缺失时仍应执行 live 重试');
+    assert.ok(Date.now() - started >= 300, '应经历 live 重试退避');
+    assert.equal(toasts.filter((m) => /无可用音源/.test(m)).length, 0);
+
+    // player.current 抛错
+    resetState();
+    installFetch();
+    settings.officialBridge = 'auto';
+    settings.fallback = 'false';
+    currentTrack = 'netease:2007';
+    globalThis.host.player.current = async () => { throw new Error('current probe failed'); };
+    officialPlan = ['unavailable', 'success'];
+    neteaseStreamCalls = 0;
+    const hit2 = await stream({ id: 'netease:2007', quality: 'high' });
+    assert.equal(hit2.url, 'https://cdn.example.test/official.flac');
+    assert.equal(neteaseStreamCalls, 2, 'player.current 抛错时仍应执行 live 重试');
+    assert.equal(toasts.filter((m) => /无可用音源/.test(m)).length, 0);
+  } finally {
+    globalThis.host.player.current = originalCurrent;
+    currentTrack = 'netease:1001';
+  }
 });

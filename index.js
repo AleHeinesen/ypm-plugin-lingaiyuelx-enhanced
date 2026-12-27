@@ -1416,15 +1416,81 @@ function recentStreamResult(key) {
 
 async function streamNoticeLive(value, silent) {
   if (silent) return false;
+  const host = getHost();
+  if (!host || !host.player || typeof host.player.current !== 'function') {
+    // 无法确认当前播放状态时不能把用户显式点播降级为预取（否则没有现场重试/失败提示）。
+    console.warn('[stream] host.player.current 不可用，按 live 请求处理');
+    return true;
+  }
   try {
-    if (typeof getHost() === 'undefined' || !getHost().player || typeof getHost().player.current !== 'function') return false;
-    const state = await getHost().player.current();
+    const state = await host.player.current();
     const current = state && state.track && state.track.id;
     if (current == null) return false;
     return sameNoticeTrack(String(current), String(value ?? ''));
+  } catch (e) {
+    console.warn('[stream] 读取 host.player.current 失败，按 live 请求处理：' + cleanErrorText(e));
+    return true;
+  }
+}
+
+const FALLBACK_ELIGIBLE_CODES = new Set(['unavailable', 'failed', 'timeout', 'network', 'signin']);
+const FALLBACK_NETWORK_CODES = new Set([
+  'etimedout', 'econnreset', 'econnrefused', 'enotfound', 'eai_again',
+  'ehostunreach', 'enetunreach', 'epipe', 'err_network', 'network_error',
+  'request_timeout', 'und_err_connect_timeout', 'und_err_headers_timeout',
+  'und_err_body_timeout', 'und_err_socket',
+]);
+const FALLBACK_NON_ELIGIBLE_CODES = new Set(['unsupported', 'aborted', 'abort', 'cancel', 'cancelled', 'canceled']);
+
+function hasUsableLuoxueSource() {
+  try {
+    return luoxue.listScripts().length > 0;
   } catch (_) {
     return false;
   }
+}
+
+function isCancellationError(err, rawCode, normalizedCode, message) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.cancelled === true || err.canceled === true || err.aborted === true) return true;
+  const name = String(err.name || '').trim().toLowerCase();
+  if (FALLBACK_NON_ELIGIBLE_CODES.has(normalizedCode) || FALLBACK_NON_ELIGIBLE_CODES.has(rawCode.toLowerCase())) return true;
+  if (name === 'cancelederror' || name === 'canceled' || name === 'cancelled') return true;
+  if (name === 'aborterror') {
+    // AbortSignal.timeout 也会抛 AbortError：若明确带超时语义仍归入可回落。
+    if (normalizedCode === 'timeout' || /timeout|timed out|超时/i.test(message)) return false;
+    return true;
+  }
+  if (normalizedCode === 'unsupported') return true;
+  if (/timeout|timed out|超时/i.test(message)) return false;
+  return /取消|已中止|aborted|\bcancel(?:led|ed)?\b/i.test(message);
+}
+
+/** 统一官方取址失败后是否回落洛雪的策略。 */
+export function shouldFallbackToLuoxue(err, options = {}) {
+  const fallbackOn = Object.prototype.hasOwnProperty.call(options, 'enabled') ? Boolean(options.enabled) : enabled();
+  if (!fallbackOn) return false;
+  const sourceAvailable = Object.prototype.hasOwnProperty.call(options, 'hasSource') ? Boolean(options.hasSource) : hasUsableLuoxueSource();
+  if (!sourceAvailable) return false;
+  if (!err) return false;
+  const rawCode = err && err.code != null ? String(err.code).trim() : '';
+  const normalizedCode = rawCode.toLowerCase();
+  const message = String((err && err.message) || err || '');
+  if (normalizedCode === 'unsupported') return false;
+  if (FALLBACK_NON_ELIGIBLE_CODES.has(normalizedCode)) return false;
+  if (isCancellationError(err, rawCode, normalizedCode, message)) return false;
+  if (FALLBACK_ELIGIBLE_CODES.has(normalizedCode)) return true;
+  if (FALLBACK_NETWORK_CODES.has(normalizedCode)) return true;
+  const status = Number(err.status || err.statusCode || err.httpStatus || 0);
+  if (status === 408 || status === 429 || status >= 500) return true;
+  const cause = err.cause;
+  if (cause && typeof cause === 'object') {
+    const causeCode = String(cause.code || '').trim().toLowerCase();
+    if (FALLBACK_NETWORK_CODES.has(causeCode)) return true;
+    if (cause.name === 'TimeoutError' || /timeout|timed out|超时/i.test(String(cause.message || ''))) return true;
+  }
+  if (/timeout|timed out|超时|network|网络|连接失败|ECONN|ENOTFOUND|EAI_AGAIN|HTTP\s*(?:408|429|5\d\d)|服务暂时不可用|服务不可用/i.test(message)) return true;
+  return false;
 }
 
 function streamRetryableError(err, id) {
@@ -1468,7 +1534,7 @@ export async function stream({ id: value, quality = 'high', reuse = false, silen
 }
 
 /**
- * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
+ * 播放：先走官方链路，官方失败且符合回落策略（unavailable/failed/timeout/network/signIn）时回落洛雪。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
  * 现场播放（当前曲=请求曲）首次解析失败后会在有限宽限预算内自动重试一次；
  * 预取请求（当前曲≠请求曲或当前曲未知/silent）不重试、不弹错、不喂失败统计。
@@ -1494,7 +1560,7 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
       if (auto?.result) return { ...auto.result, url: auto.result.url };
       const failure = auto?.unavailableError || auto?.error;
       if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
-      if (!enabled() || failure.code !== 'unavailable') throw failure;
+      if (!shouldFallbackToLuoxue(failure)) throw failure;
       const officialError = failure.message || '';
       const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt, { retryBypass }).catch(() => null);
       if (direct) return direct;
@@ -1532,7 +1598,7 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
         const bridged = await tryBridge(deadline, fallbackTarget);
         if (bridged) return { ...bridged, url: bridged.url };
       }
-      if (!enabled() || e?.code !== 'unavailable') throw e;
+      if (!shouldFallbackToLuoxue(e)) throw e;
 
       // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，
       // 第三方音源往往支持同一个平台，能直接换到可播地址。

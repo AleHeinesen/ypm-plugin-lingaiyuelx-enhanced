@@ -32,6 +32,7 @@ import {
 import { getAsyncLocalStorage, setAsyncLocalStorageForTest } from './async-context.js';
 import { getVmModule, ensureNodeVm, getNodeCrypto, ensureNodeCrypto, setNodeCryptoForTest } from './realm-context.js';
 import { getHost, captureHostForIsolation } from './host-context.js';
+import { downloadRemoteText, MAX_REMOTE_SCRIPT_BYTES } from './url-safety.js';
 
 // Node 环境动态取得独立 realm（node:vm）；QuickJS 等无 node:vm 宿主保持 null，走 fail-closed 隔离。
 await ensureNodeVm();
@@ -272,6 +273,9 @@ function builtinSubscriptionRepoId(value) {
 /** 取脚本所属的内置订阅仓库 ID；自定义导入副本（无内置 subscription/origin）返回空串。 */
 export function builtinRepoIdOfScript(script) {
   if (!script || typeof script !== 'object') return '';
+  // 显式标记的手动 URL 导入（含新写入的 originKind:'custom'）绝不归入内置仓库，
+  // 即使其 origin 指向内置仓库同源地址；旧 scripts.json 无标记条目仍保留 origin 回退兼容。
+  if (script.originKind === 'custom' || script.subscription === null) return '';
   const subscription = script.subscription;
   if (typeof subscription === 'string') {
     if (subscription.trim()) return builtinSubscriptionRepoId(subscription);
@@ -640,6 +644,7 @@ function processScriptItem(item, plan, { manualRuntime, consoleMode }, pending, 
     const waiting = loadInto(key, executionSource, item.importedAt, {
       origin: item.origin,
       subscription: item.subscription,
+      originKind: item.originKind || '',
       disabledKeys: manualRuntime ? new Set() : disabledKeys,
       disabledInfoNames: manualRuntime ? new Set() : disabledInfoNames,
       skipDisabled: !consoleMode && !manualRuntime,
@@ -772,6 +777,7 @@ function persist() {
     importedAt: x.importedAt,
     ...(x.origin ? { origin: x.origin } : {}),
     ...(x.subscription ? { subscription: x.subscription } : {}),
+    ...(x.originKind ? { originKind: x.originKind } : {}),
     ...(x.multiBackend ? {
       multiBackend: true,
       backendCount: x.backendCount,
@@ -3948,6 +3954,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     backendGroups: backendProfile.backendGroups,
     origin: extra.origin || '',
     subscription: extra.subscription || '',
+    originKind: extra.originKind || '',
     importedAt: importedAt || Date.now(),
     consoleLogs: Array.isArray(extra.consoleLogs) ? extra.consoleLogs : [],
     timerRuntime,
@@ -3986,6 +3993,7 @@ function registerManagedPlaceholder(item, plan, hash) {
     backendGroups: plan.allChildren.length,
     origin: item.origin || '',
     subscription: item.subscription || '',
+    originKind: item.originKind || '',
     importedAt: item.importedAt || Date.now(),
     consoleLogs: [],
   });
@@ -4024,7 +4032,7 @@ export async function importScript(name, source, meta = {}) {
   const plan = buildWrapperPlans(planList, disabledKeys).get(key) || null;
   let info;
   if (plan && plan.fullyManaged) {
-    registerManagedPlaceholder({ name: key, source: fullText, importedAt: meta.importedAt, origin: meta.origin, subscription: meta.subscription }, plan, fingerprint(fullText));
+    registerManagedPlaceholder({ name: key, source: fullText, importedAt: meta.importedAt, origin: meta.origin, subscription: meta.subscription, originKind: meta.originKind }, plan, fingerprint(fullText));
     info = { name: key, sources: [], actions: ['musicUrl'] };
   } else {
     // loadInto 对同步上报的脚本直接返回结果，对异步上报的返回 Promise，await 两种都吃得下
@@ -4053,27 +4061,34 @@ export async function importFromUrl(name, url, meta = {}) {
   const key = String(name || '').trim();
   if (!key) fail('setup', '请给音源起一个名字');
   const target = String(url || '').trim();
-  if (!/^https?:\/\//i.test(target)) fail('setup', '请填写 http(s) 开头的音源地址');
-  if (target.length > 2048) fail('setup', '地址过长');
 
-  let response;
+  let downloaded;
   try {
-    response = await fetch(target, {
+    downloaded = await downloadRemoteText(target, {
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36' },
-      signal: AbortSignal.timeout(20000),
+      timeoutMs: 20000,
+      maxBytes: MAX_REMOTE_SCRIPT_BYTES,
     });
   } catch (e) {
-    fail('failed', t('无法下载音源脚本：{msg}', { msg: e && e.message ? e.message : String(e) }));
+    const msg = e && e.message ? e.message : String(e);
+    if (e && e.code === 'UNSAFE_URL') fail('setup', msg);
+    if (e && e.status) fail('failed', t('下载音源失败（HTTP {status}）', { status: e.status }));
+    if (/重定向|地址过长|内容过大/.test(msg)) fail('failed', msg);
+    fail('failed', t('无法下载音源脚本：{msg}', { msg }));
   }
-  if (!response.ok) fail('failed', t('下载音源失败（HTTP {status}）', { status: response.status }));
 
-  const text = await response.text();
+  const text = downloaded.text;
   if (!text || !text.trim()) fail('failed', '下载到的脚本是空的');
   // 先快速拦下 HTML 错误页 / 语法错误 / 体积异常，再交给 importScript 真实执行校验（支持混淆脚本）
   const fastError = checkScriptText(text);
   if (fastError) fail('failed', '这个地址返回的内容不像洛雪音源脚本：' + fastError);
 
-  const info = await importScript(key, text, { ...meta, origin: target });
+  const info = await importScript(key, text, {
+    ...meta,
+    origin: target,
+    originKind: 'custom',
+    subscription: '',
+  });
   console.warn('[luoxue] 从网络导入「' + key + '」: ' + target);
   return { ...info, from: target };
 }

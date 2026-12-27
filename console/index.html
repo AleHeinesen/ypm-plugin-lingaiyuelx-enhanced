@@ -4368,10 +4368,10 @@ document.addEventListener('click', async (event) => {
         await api('/api/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name }) });
         toast('已取消');
       } else if (act === 'lx-sync') {
-        const res = await api('/api/sources/subscription/sync', { method: 'POST' });
+        const res = await api('/api/sources/subscription/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
         toast(res.busy ? '已有同步或检查正在进行' : '已开始同步订阅并检查音源…');
       } else if (act === 'lx-restore') {
-        const res = await api('/api/sources/subscription/restore', { method: 'POST' });
+        const res = await api('/api/sources/subscription/restore', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
         toast(res.busy ? '已有同步或检查正在进行' : '已恢复被移除的订阅音源，开始同步…');
       } else if (act === 'lx-custom-add') {
         const repo = (document.getElementById('lx-custom-repo') || {}).value || '';
@@ -4388,7 +4388,7 @@ document.addEventListener('click', async (event) => {
           if (el) el.value = '';
         }
         lxView.customOpen = false;
-        const res = await api('/api/sources/subscription/sync', { method: 'POST' });
+        const res = await api('/api/sources/subscription/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
         toast(res.busy ? '自定义仓库已保存；已有同步或检查正在进行' : '已保存自定义仓库，开始同步…');
       } else if (act === 'lx-custom-remove') {
         if (!confirm('移除这个自定义仓库及其自动导入的音源？')) { btn.disabled = false; return; }
@@ -4705,7 +4705,7 @@ $('#btn-diag-copy')?.addEventListener('click', async () => {
 $('#btn-diag-clear')?.addEventListener('click', async () => {
   if (!confirm('清空插件诊断日志？')) return;
   try {
-    await api('/api/debug/diagnostics/clear', { method: 'POST' });
+    await api('/api/debug/diagnostics/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
     diagState.text = '__cleared__';
     renderDiagnostics({ exists: true, text: '', bytes: 0, lines: 0 });
     toast('已清空插件诊断日志');
@@ -4721,7 +4721,7 @@ async function openLogTerminal(event) {
   const btn = event && event.currentTarget;
   if (btn) btn.disabled = true;
   try {
-    const res = await api('/api/debug/logs', { method: 'POST' });
+    const res = await api('/api/debug/logs', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
     const via = res && res.via ? '（' + res.via + '）' : '';
     const missing = Array.isArray(res && res.files)
       ? res.files.filter((file) => file && file.exists === false).length

@@ -6,7 +6,7 @@
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +20,7 @@ import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
+import { createProbeLogger } from './probe-log.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -125,27 +126,13 @@ const evaluationTracks = new Map();
 const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
 const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
-const PROBE_FILE = path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
-const log = (msg) => {
-  const line = new Date().toISOString().slice(11, 19) + ' ' + msg;
-  console.log(line);
-  try { appendFileSync(PROBE_FILE, line + '\n', 'utf8'); } catch { /* 落盘失败不影响主流程 */ }
-};
+const PROBE_FILE = process.env.YPM_PROBE_LOG || path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
+// 先脱敏消息体，再加时间戳写入探针日志；并镜像 console.log/warn/error。
+const { log } = createProbeLogger(PROBE_FILE);
 // 第三方洛雪脚本偶尔会抛出没人接管的异步拒绝；控制台不能因此退出
 process.on('unhandledRejection', (reason) => {
   log('捕获未处理的异步错误（已忽略）: ' + (reason && reason.message ? reason.message : String(reason)));
 });
-// 插件里的 console.log 走的是本进程 stdout，重定向到文件时可能被缓冲；
-// 这里同步镜像一份到独立文件，扫码探针才不会丢。
-for (const level of ['log', 'warn', 'error']) {
-  const original = console[level].bind(console);
-  console[level] = (...args) => {
-    original(...args);
-    try {
-      appendFileSync(PROBE_FILE, new Date().toISOString().slice(11, 19) + ' [' + level + '] ' + args.map(String).join(' ') + '\n', 'utf8');
-    } catch { /* 忽略 */ }
-  };
-}
 
 function readPluginSettingDefaults() {
   try {
@@ -473,16 +460,169 @@ function isImageBytes(bytes) {
     String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'WEBP';
 }
 
-async function readBody(req) {
-  const chunks = [];
-  for await (const c of req) chunks.push(c);
-  if (!chunks.length) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return {}; }
+const MAX_BODY_BYTES = 1024 * 1024;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
+const SETTINGS_ENUMS = {
+  signInProvider: ['netease', 'qq'],
+  'qq:loginMode': ['wechat', 'qq', 'app'],
+  quality: ['auto_best', 'master', 'hires', 'lossless', 'high', 'standard'],
+  'qq:quality': ['auto_best', 'master', 'hires', 'lossless', 'high', 'standard'],
+  'netease:quality': ['auto_best', 'master', 'hires', 'lossless', 'high', 'standard'],
+  searchMode: ['auto', 'alternate', 'netease', 'qq'],
+  sourceMode: ['auto', 'manual', 'builtin:hebijunge/musicfree-plugins', 'builtin:dialen2/lx-music-source', 'builtin:Miao-moe/Lumen-Music-Source', 'builtin:liuyunss/LX-source', 'builtin:pdone/lx-music-source'],
+  officialBridge: ['off', 'auto', 'fallback', 'prefer'],
+  officialBridgeProvider: ['netease', 'qq'],
+  noticeMode: ['every', 'unique', 'off'],
+  activeProvider: ['netease', 'qq'],
+};
+
+function validateSettingsPatch(rawPatch) {
+  if (!rawPatch || typeof rawPatch !== 'object' || Array.isArray(rawPatch)) {
+    throw new HttpError(400, '设置请求体必须是 JSON 对象');
+  }
+  const clean = {};
+  for (const key of Object.keys(rawPatch)) {
+    const value = rawPatch[key];
+    if (Object.prototype.hasOwnProperty.call(SETTINGS_ENUMS, key)) {
+      if (typeof value !== 'string' || !SETTINGS_ENUMS[key].includes(value)) {
+        throw new HttpError(400, '设置项 ' + key + ' 的类型或取值不合法');
+      }
+    } else if (key === 'fallback' || key === 'hideLyricTranslation') {
+      if (!(typeof value === 'boolean' || value === 'true' || value === 'false')) {
+        throw new HttpError(400, '设置项 ' + key + ' 的类型不合法');
+      }
+    } else if (key === 'sourceName') {
+      if (typeof value !== 'string' || value.length > 256) {
+        throw new HttpError(400, '设置项 sourceName 的类型不合法');
+      }
+    } else {
+      throw new HttpError(400, '未知设置项：' + key);
+    }
+    clean[key] = value;
+  }
+  return clean;
+}
+
+function allowedAuthorities() {
+  let port = PORT;
+  try {
+    const address = server.address();
+    if (address && typeof address === 'object' && address.port) port = address.port;
+  } catch (_) { /* 测试或启动阶段 */ }
+  const allowed = new Set(['127.0.0.1:' + port, 'localhost:' + port]);
+  if (port === 80) {
+    allowed.add('127.0.0.1');
+    allowed.add('localhost');
+  }
+  return allowed;
+}
+
+function isAllowedOrigin(value, allowed) {
+  const raw = String(value || '').trim();
+  if (!raw || raw.toLowerCase() === 'null') return false;
+  let parsed;
+  try { parsed = new URL(raw); } catch (_) { return false; }
+  if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return false;
+  if (!allowed.has(parsed.host.toLowerCase())) return false;
+  const normalized = raw.replace(/\/$/, '').toLowerCase();
+  return normalized === parsed.origin.toLowerCase();
+}
+
+function isAllowedReferer(value, allowed) {
+  const raw = String(value || '').trim();
+  if (!raw) return false;
+  let parsed;
+  try { parsed = new URL(raw); } catch (_) { return false; }
+  if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return false;
+  return allowed.has(parsed.host.toLowerCase());
+}
+
+function isJsonContentType(value) {
+  const type = String(value || '').split(';', 1)[0].trim().toLowerCase();
+  return type === 'application/json';
+}
+
+function readBody(req) {
+  const lengthHeader = req.headers['content-length'];
+  if (lengthHeader !== undefined) {
+    const length = Number(lengthHeader);
+    if (Number.isFinite(length) && length > MAX_BODY_BYTES) {
+      return Promise.reject(new HttpError(413, '请求体过大（上限 1MB）'));
+    }
+  }
+  return new Promise((resolve, reject) => {
+    if (req.readableEnded) return resolve({});
+    const chunks = [];
+    let total = 0;
+    let done = false;
+    const settle = (fn, value) => {
+      if (done) return;
+      done = true;
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      req.removeListener('aborted', onAborted);
+      fn(value);
+    };
+    const onData = (raw) => {
+      const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        try { req.pause(); } catch (_) { /* 忽略 */ }
+        settle(reject, new HttpError(413, '请求体过大（上限 1MB）'));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (!chunks.length) return settle(resolve, {});
+      const rawText = Buffer.concat(chunks, total).toString('utf8');
+      if (!rawText.trim()) return settle(resolve, {});
+      try {
+        settle(resolve, JSON.parse(rawText));
+      } catch (_) {
+        settle(reject, new HttpError(400, '请求体不是合法 JSON'));
+      }
+    };
+    const onError = () => settle(reject, new HttpError(400, '读取请求体失败'));
+    const onAborted = () => settle(reject, new HttpError(400, '请求已中止'));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+  });
 }
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   try {
+    const allowed = allowedAuthorities();
+    const hostHeader = String(req.headers.host || '').trim().toLowerCase();
+    if (!allowed.has(hostHeader)) {
+      return json(res, 403, { error: 'Host 不被允许' });
+    }
+    const originHeader = req.headers.origin;
+    if (originHeader !== undefined && !isAllowedOrigin(originHeader, allowed)) {
+      return json(res, 403, { error: 'Origin 不被允许' });
+    }
+    const refererHeader = req.headers.referer;
+    if (refererHeader !== undefined && !isAllowedReferer(refererHeader, allowed)) {
+      return json(res, 403, { error: 'Referer 不被允许' });
+    }
+    if (String(req.headers['sec-fetch-site'] || '').trim().toLowerCase() === 'cross-site') {
+      return json(res, 403, { error: '拒绝跨站请求' });
+    }
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(String(req.method || '').toUpperCase()) && !isJsonContentType(req.headers['content-type'])) {
+      return json(res, 415, { error: '状态变更请求必须使用 Content-Type: application/json' });
+    }
     if (url.pathname === '/' || url.pathname === '/index.html') {
       const html = readFileSync(path.join(HERE, 'index.html'), 'utf8');
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -546,7 +686,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/settings' && req.method === 'POST') {
-      const patch = await readBody(req);
+      const patch = validateSettingsPatch(await readBody(req));
       writeSettings({ ...readStoredSettings(), ...patch });
       if (Object.prototype.hasOwnProperty.call(patch, 'activeProvider')) forceProviderOverride(String(patch.activeProvider || '').trim());
       return json(res, 200, { ok: true, settings: readSettings() });
@@ -1151,10 +1291,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/accounts/verify' && req.method === 'POST') {
-      const body = await readBody(req).catch((e) => {
+      let body;
+      try {
+        body = await readBody(req);
+      } catch (e) {
+        if (e instanceof HttpError) throw e;
         console.warn('[console] 读取账号校验请求体失败：' + cleanErrorText(e));
-        return {};
-      });
+        body = {};
+      }
       const pname = body.provider || url.searchParams.get('provider') || 'qq';
       if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
       const mod = await provider(pname);
@@ -1195,8 +1339,13 @@ const server = http.createServer(async (req, res) => {
 
     return json(res, 404, { error: 'not found' });
   } catch (e) {
+    const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status < 600 ? e.status : 500;
     log('请求失败 ' + url.pathname + ': ' + (e && e.stack ? e.stack.split('\n')[0] : e));
-    return json(res, 500, { error: e && e.message ? e.message : String(e) });
+    if (status === 413) {
+      res.setHeader('Connection', 'close');
+      res.once('finish', () => { try { req.destroy(); } catch (_) { /* 忽略 */ } });
+    }
+    return json(res, status, { error: e && e.message ? e.message : String(e) });
   }
 });
 
