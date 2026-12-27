@@ -364,17 +364,40 @@ scheduleProviderPoll();
 
 function target(value) {
   const { provider, id } = decode(value);
-  // 裸 id 优先归当前账号所属音源，而不是写死网易云：
+  // 裸 QQ MID（14 位含字母数字，如 0012TE8N0I2WN7）自动识别归属 QQ，避免旧缓存或跨源歌单里
+  // 未带前缀的 QQ 专辑/歌手编号在当前切到网易云账号时被误路由到网易云报错。
+  const inferred = !provider && /^[0-9A-Za-z]{14}$/.test(id) && /[A-Za-z]/.test(id) ? 'qq' : '';
+  // 其余裸 id 优先归当前账号所属音源，而不是写死网易云：
   // 宿主的页面缓存里可能存着切换前的 id，跟着账号走才不会张冠李戴。
-  const name = provider || activeAccountProvider() || PRIMARY;
+  const name = provider || inferred || activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api) throw Object.assign(new Error(t('未知音源')), { code: 'unsupported' });
   return { provider: name, api, id };
 }
 
-/** 把 provider 返回的实体里的 id 全部加上命名空间 */
-const tagTrack = (provider, track) => track && { ...track, id: encode(provider, track.id) };
-const tagAlbum = (provider, album) => album && { ...album, id: encode(provider, album.id) };
+/** 把 provider 返回的实体里的 id（含专辑/歌手嵌套 id）全部加上命名空间 */
+const tagEntityId = (provider, raw) => {
+  const s = String(raw ?? '').trim();
+  return s ? encode(provider, s) : s;
+};
+const tagTrack = (provider, track) => track && {
+  ...track,
+  id: encode(provider, track.id),
+  artists: Array.isArray(track.artists)
+    ? track.artists.map((a) => (a && typeof a === 'object' ? { ...a, id: tagEntityId(provider, a.id) } : a))
+    : track.artists,
+  album: track.album && typeof track.album === 'object'
+    ? { ...track.album, id: tagEntityId(provider, track.album.id) }
+    : track.album,
+};
+const tagAlbum = (provider, album) => album && {
+  ...album,
+  id: encode(provider, album.id),
+  artistId: album.artistId ? tagEntityId(provider, album.artistId) : album.artistId,
+  artists: Array.isArray(album.artists)
+    ? album.artists.map((a) => (a && typeof a === 'object' ? { ...a, id: tagEntityId(provider, a.id) } : a))
+    : album.artists,
+};
 const tagArtist = (provider, artist) => artist && { ...artist, id: encode(provider, artist.id) };
 const tagPlaylist = (provider, playlist) => playlist && {
   ...playlist,
