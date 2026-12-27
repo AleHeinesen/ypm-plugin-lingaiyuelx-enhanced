@@ -1625,6 +1625,12 @@ function recentStreamResult(key) {
   return cloneStreamResult(entry.result);
 }
 
+export async function clearCache() {
+  recentStreamResults.clear();
+  luoxue.clearRuntimeRouteCache();
+  return {};
+}
+
 export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
