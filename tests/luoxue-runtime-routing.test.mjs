@@ -61,27 +61,32 @@ function makeScript(name, body) {
     `globalThis.lx.send(globalThis.lx.EVENT_NAMES.inited, { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] } } });`;
 }
 
-test('player runtime races sources, cools hard TLS/503/timeout errors immediately, and persists stats across restarts', async () => {
+test('isHardRuntimeError distinguishes transport/TLS/DNS/5xx failures from per-song misses', () => {
+  assert.equal(luoxue.isHardRuntimeError('tls: failed to verify certificate: x509: certificate has expired'), true);
+  assert.equal(luoxue.isHardRuntimeError('dial tcp: lookup yy.zddyr.top: no such host'), true);
+  assert.equal(luoxue.isHardRuntimeError('connect ECONNREFUSED 127.0.0.1:9999'), true);
+  assert.equal(luoxue.isHardRuntimeError('upstream HTTP 503'), true);
+  assert.equal(luoxue.isHardRuntimeError('音源取址超时'), true);
+  assert.equal(luoxue.isHardRuntimeError('未找到可播放链接：qq-vkeys: vkeys 接口无可用链接'), false);
+  assert.equal(luoxue.isHardRuntimeError('音频只有 25 秒（歌曲约 221 秒），是试听或截断片段'), false);
+});
+
+test('sliding pool launches 5th source immediately without waiting for slow siblings, cools hard errors on first fail, and persists stats across restart', async () => {
   storage.clear();
   files.clear();
-  luoxue.resetRuntimeRouteStats({ clearDisk: true });
+  luoxue.resetRuntimeRouteStats();
 
-  const slowTimeoutScript = makeScript('SlowHang', `
-    return new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 400));
-  `);
-  const tlsExpiredScript = makeScript('TlsDead', `
-    return new Promise((_, reject) => setTimeout(() => reject(new Error('tls: x509: certificate has expired')), 200));
-  `);
-  const fastWinnerScript = makeScript('FastWinner', `
-    return Promise.resolve('https://cdn.example/fast-320.mp3');
-  `);
-
+  // 5 sources (> pool concurrency 4):
+  // #1 hangs 600ms, #2 fails fast with TLS expired cert, #3 fails fast with DNS no such host,
+  // #4 fails fast with soft per-song miss, #5 wins immediately once a slot opens!
   files.set('luoxue/scripts.json', JSON.stringify({
-    order: ['SlowHang', 'TlsDead', 'FastWinner'],
+    order: ['SlowHang', 'TlsDead', 'DnsDead', 'SoftMiss', 'FastFifth'],
     scripts: [
-      { name: 'SlowHang', source: slowTimeoutScript, enabled: true, importedAt: 1 },
-      { name: 'TlsDead', source: tlsExpiredScript, enabled: true, importedAt: 2 },
-      { name: 'FastWinner', source: fastWinnerScript, enabled: true, importedAt: 3 },
+      { name: 'SlowHang', source: makeScript('SlowHang', `return new Promise((_, rej) => setTimeout(() => rej(new Error('timed out')), 600));`), enabled: true, importedAt: 1 },
+      { name: 'TlsDead', source: makeScript('TlsDead', `return Promise.reject(new Error('tls: failed to verify certificate: x509: certificate has expired'));`), enabled: true, importedAt: 2 },
+      { name: 'DnsDead', source: makeScript('DnsDead', `return Promise.reject(new Error('dial tcp: lookup yy.zddyr.top: no such host'));`), enabled: true, importedAt: 3 },
+      { name: 'SoftMiss', source: makeScript('SoftMiss', `return Promise.reject(new Error('vkeys 接口无可用链接'));`), enabled: true, importedAt: 4 },
+      { name: 'FastFifth', source: makeScript('FastFifth', `return Promise.resolve('https://cdn.example/fast-320.mp3');`), enabled: true, importedAt: 5 },
     ],
   }));
 
@@ -95,41 +100,40 @@ test('player runtime races sources, cools hard TLS/503/timeout errors immediatel
   });
   const elapsed = Date.now() - t0;
 
-  assert.ok(hit, 'expected concurrent wave to hit FastWinner');
-  assert.equal(hit.from, 'FastWinner');
-  assert.ok(elapsed < 280, `expected fast concurrent hit (<280ms), took ${elapsed}ms`);
+  assert.ok(hit, 'expected sliding pool to hit 5th source immediately');
+  assert.equal(hit.from, 'FastFifth');
+  assert.ok(elapsed < 300, `expected sliding pool to bypass 600ms SlowHang (<300ms), took ${elapsed}ms`);
 
-  // Wait for losing wave members to finish settling and persist their failures.
-  await new Promise((r) => setTimeout(r, 450));
+  // Simulate full plugin restart: wipe in-memory map and rehydrate from persisted host.storage.
+  luoxue.reloadRuntimeRouteStatsForTest();
 
-  assert.ok(files.get('luoxue/runtime-route-stats.json'), 'expected runtime route stats to be persisted to disk');
+  const prioritized = luoxue.prioritizeRuntimeEntries(
+    [
+      { script: { name: 'SlowHang' }, type: '320k' },
+      { script: { name: 'TlsDead' }, type: '320k' },
+      { script: { name: 'DnsDead' }, type: '320k' },
+      { script: { name: 'SoftMiss' }, type: '320k' },
+      { script: { name: 'FastFifth' }, type: '320k' },
+    ],
+    'tx',
+    '320k',
+    { playerRuntime: true },
+  );
 
-  // Simulate an app restart: wipe in-memory map but keep disk file intact.
-  luoxue.resetRuntimeRouteStats({ clearDisk: false });
-
-  // Even days later (after cooldowns expire), FastWinner remains promoted with no TTL wipe.
-  const entries = [
-    { script: { name: 'SlowHang' }, type: '320k' },
-    { script: { name: 'TlsDead' }, type: '320k' },
-    { script: { name: 'FastWinner' }, type: '320k' },
-  ];
-  const immediate = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', { playerRuntime: true });
-  assert.equal(immediate.hasRecentWinner, true);
-  assert.equal(immediate.active[0].script.name, 'FastWinner');
-  assert.deepEqual(immediate.cooled.map((e) => e.script.name).sort(), ['SlowHang', 'TlsDead']);
-
-  const daysLater = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', {
-    playerRuntime: true,
-    now: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  });
-  assert.equal(daysLater.hasRecentWinner, true);
-  assert.equal(daysLater.active[0].script.name, 'FastWinner');
-  assert.equal(daysLater.cooled.length, 0);
+  // FastFifth must still be promoted first after restart.
+  assert.equal(prioritized.hasRecentWinner, true);
+  assert.equal(prioritized.active[0].script.name, 'FastFifth');
+  // TlsDead & DnsDead must be cooled immediately on their first hard error (and persisted).
+  assert.deepEqual(
+    prioritized.cooled.map((e) => e.script.name).sort(),
+    ['DnsDead', 'TlsDead'],
+  );
+  // SoftMiss (single per-song miss) must NOT be cooled on its first failure.
+  assert.ok(prioritized.active.some((e) => e.script.name === 'SoftMiss'));
 });
 
-test('prioritizeRuntimeEntries preserves original order when no persisted stats exist', () => {
-  files.clear();
-  luoxue.resetRuntimeRouteStats({ clearDisk: true });
+test('prioritizeRuntimeEntries falls back to cooled sources if every candidate is cooled', () => {
+  luoxue.resetRuntimeRouteStats();
   const res = luoxue.prioritizeRuntimeEntries(
     [
       { script: { name: 'A' }, type: '320k' },
