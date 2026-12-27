@@ -314,9 +314,12 @@ function activateLocalProvider(name) {
 function scheduleProviderPoll() {
   if (typeof getHost() === 'undefined' || getHost().__console) return;
   if (typeof setTimeout !== 'function') return;
+  const CONSOLE_POLL_FAIL_THRESHOLD = 3;
+  let consecutiveFailures = 0;
   const tick = async () => {
     try {
       const resp = await fetch(CONSOLE_URL + '/api/provider', { signal: AbortSignal.timeout(1500) });
+      consecutiveFailures = 0;
       setConsoleAlive(true);
       if (resp.ok) {
         const data = await resp.json().catch((e) => {
@@ -345,10 +348,11 @@ function scheduleProviderPoll() {
         }
       }
     } catch (e) {
-      // 控制台连不上：依赖本机代理的地址（如 QQ 封面）改走直连；只在状态由真翻假时提示一次，
-      // 常态不可达期间保持静默，避免每 2 秒一条 warn 写满 256KB 环形诊断日志。
-      if (isConsoleAlive()) {
-        console.warn('[multisource] 控制台轮询失败：' + cleanErrorText(e));
+      consecutiveFailures++;
+      // Require consecutive poll failures before declaring the local console unreachable so a
+      // single transient timeout never flashes a disconnect toast or wipes the host page cache.
+      if (isConsoleAlive() && consecutiveFailures >= CONSOLE_POLL_FAIL_THRESHOLD) {
+        console.warn(`[multisource] 控制台连续 ${consecutiveFailures} 次轮询失败：` + cleanErrorText(e));
         setConsoleAlive(false);
         invalidateHostCache();
         toastNotice('控制台连接中断，登录与音源管理暂不可用，QQ 封面已回落直连');

@@ -75,6 +75,107 @@ export function setJobInvocationStorageForTest(storage) {
 const MAX_SCRIPTS = 50;
 /** 单次取址超时（毫秒）；慢但会成功的源实测需 ~8s，放宽到 9s（仍受总 deadline 限制），避免 5s 截断慢成功 */
 const TIMEOUT = 9000;
+const PLAYER_SOURCE_TIMEOUT = 3500;
+/** 播放器运行时小并发竞速批大小：同批并发探测，首个达标即刻返回 */
+const PLAYER_RACE_CONCURRENCY = 3;
+/** 运行期动态路由记忆（仅驻留当前会话内存，不修改 health.json） */
+const RUNTIME_HIT_TTL_MS = 15 * 60 * 1000;
+const RUNTIME_COOLDOWN_MS = 3 * 60 * 1000;
+const RUNTIME_MAX_COOLDOWN_MS = 10 * 60 * 1000;
+const RUNTIME_DEMOTE_MS = 3 * 60 * 1000;
+const runtimeRouteStats = new Map();
+
+function runtimeRouteKey(scriptName, source, tier) {
+  return `${String(scriptName || '')}\u0000${String(source || '')}\u0000${String(tier || '')}`;
+}
+
+export function resetRuntimeRouteStats() {
+  runtimeRouteStats.clear();
+}
+
+function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
+  const key = runtimeRouteKey(scriptName, source, tier);
+  const now = Date.now();
+  const prev = runtimeRouteStats.get(key) || {};
+  runtimeRouteStats.set(key, {
+    ...prev,
+    lastHitAt: now,
+    lastElapsedMs: Math.max(1, Number(elapsedMs) || 1),
+    failStreak: 0,
+    belowStreak: 0,
+    cooldownUntil: 0,
+    demoteUntil: 0,
+  });
+}
+
+function recordRuntimeFailure(scriptName, source, tier, { isTimeout = false, isBelow = false } = {}) {
+  const key = runtimeRouteKey(scriptName, source, tier);
+  const now = Date.now();
+  const prev = runtimeRouteStats.get(key) || {};
+  if (isBelow) {
+    const belowStreak = (prev.belowStreak || 0) + 1;
+    runtimeRouteStats.set(key, {
+      ...prev,
+      belowStreak,
+      demoteUntil: belowStreak >= 2 ? now + RUNTIME_DEMOTE_MS : (prev.demoteUntil || 0),
+    });
+    return;
+  }
+  const failStreak = (prev.failStreak || 0) + 1;
+  const shouldCool = isTimeout || failStreak >= 2;
+  const backoff = Math.min(RUNTIME_MAX_COOLDOWN_MS, RUNTIME_COOLDOWN_MS * Math.pow(2, Math.max(0, failStreak - 1)));
+  runtimeRouteStats.set(key, {
+    ...prev,
+    failStreak,
+    cooldownUntil: shouldCool ? now + backoff : (prev.cooldownUntil || 0),
+  });
+}
+
+/**
+ * Prioritize candidates using live session performance:
+ * 1) Recently successful sources (within 15 min) promoted first, fastest first (even multiBackend).
+ * 2) Normal unproven sources in their original routing-table order.
+ * 3) Demoted sources (repeatedly returned lower bitrate than requested).
+ * 4) Cooled sources (timed out or consecutive failures) skipped unless all sources are cooled.
+ */
+export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime = true, now = Date.now() } = {}) {
+  if (!playerRuntime || !Array.isArray(entries) || entries.length <= 1) {
+    return { active: Array.isArray(entries) ? entries : [], cooled: [], hasRecentWinner: false };
+  }
+  const recentWinners = [];
+  const normal = [];
+  const demoted = [];
+  const cooled = [];
+  for (const entry of entries) {
+    const name = entry?.script?.name || '';
+    const stat = runtimeRouteStats.get(runtimeRouteKey(name, source, tier));
+    if (stat && stat.cooldownUntil > now) {
+      cooled.push({ entry, until: stat.cooldownUntil });
+      continue;
+    }
+    if (stat && stat.demoteUntil > now) {
+      demoted.push(entry);
+      continue;
+    }
+    if (stat && stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS) {
+      recentWinners.push({ entry, elapsed: stat.lastElapsedMs || 99999, hitAt: stat.lastHitAt });
+      continue;
+    }
+    normal.push(entry);
+  }
+  recentWinners.sort((a, b) => (a.elapsed - b.elapsed) || (b.hitAt - a.hitAt));
+  const active = [...recentWinners.map((x) => x.entry), ...normal, ...demoted];
+  if (!active.length && cooled.length) {
+    // Fail-safe: if every source is cooled, retry oldest-cooled first rather than returning empty.
+    cooled.sort((a, b) => a.until - b.until);
+    return { active: cooled.map((x) => x.entry), cooled: [], hasRecentWinner: false };
+  }
+  return {
+    active,
+    cooled: cooled.map((x) => x.entry),
+    hasRecentWinner: recentWinners.length > 0,
+  };
+}
 let scriptAttemptTimeoutMs = TIMEOUT;
 /** 内部/测试可配置单次脚本尝试超时；不传/非法值恢复默认 TIMEOUT */
 export function setScriptTimeoutForTest(ms) {
@@ -5534,7 +5635,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const qNote = pickedType && pickedType !== targetQuality
       ? '请求 ' + reqLabel + ' → 取 ' + qualityLabel(pickedType)
       : reqLabel;
-    console.warn('[luoxue] 顺序尝试「' + script.name + '」(' + effectiveSource + ' · ' + qNote +
+    const perSourceTimeout = playerRuntime ? PLAYER_SOURCE_TIMEOUT : TIMEOUT;
+    console.warn('[luoxue] ' + (options.concurrent ? '并发尝试「' : '顺序尝试「') + script.name + '」(' + effectiveSource + ' · ' + qNote +
       (phaseNote ? ' · ' + phaseNote : '') + ')');
     let url;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -5567,7 +5669,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
           source: effectiveSource,
           info: { type: pickedType, musicInfo: effectiveInfo },
         }, handlerOptions)),
-        Math.min(scriptAttemptTimeoutMs, remaining),
+        Math.min(options.concurrent ? perSourceTimeout : TIMEOUT, scriptAttemptTimeoutMs, remaining),
         controller ? controller.signal : parentSignal,
       );
       if (unlinkAbort) { unlinkAbort(); unlinkAbort = null; }
@@ -5582,6 +5684,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         try { controller.abort(e); } catch (_) { /* 已放弃 */ }
       }
       lastErrorText = message;
+      const isTimeout = /超时|timed?\s*out|aborted/i.test(message);
+      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { isTimeout });
       console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
       logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
@@ -5590,6 +5694,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (typeof url === 'string') url = unwrapMaskedUrl(url);
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
       lastErrorText = '未返回播放地址';
+      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality);
       console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 未返回地址（耗时 ' + elapsedMs() + '）');
       logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
@@ -5605,8 +5710,11 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       quality: targetQuality,
       claimedType: pickedType,
     });
+    if (parentSignal && parentSignal.aborted) return { status: 'cancelled' };
     if (!probe.ok) {
       lastErrorText = probe.error;
+      const isTimeout = /超时|timed?\s*out|aborted/i.test(String(probe.error || ''));
+      if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { isTimeout });
       console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
         probe.error + '，尝试下一个音源');
       logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
@@ -5643,8 +5751,10 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       ...(crossMeta ? crossExtra : {}),
     };
     const actualLabel = probe.actualLabel || qualityLabel(actualType);
+    const totalElapsed = Date.now() - startedAt;
     if (satisfies || options.acceptBelow) {
-      recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo, crossExtra);
+      if (playerRuntime && !context.crossSource && satisfies) recordRuntimeHit(script.name, source, targetQuality, totalElapsed);
+      recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, totalElapsed, musicInfo, crossExtra);
       console.warn('[luoxue] 「' + script.name + '」命中 ' + effectiveSource + ': ' +
         (effectiveInfo.name || '') + ' (id=' + (effectiveInfo.id || '') + ')' +
         '（耗时 ' + elapsedMs() + '，实测 ' + actualLabel +
@@ -5654,7 +5764,9 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     }
     const note = probe.qualityReason || actualLabel;
     lastErrorText = note || reqLabel;
-    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo, crossExtra);
+    if (playerRuntime && !context.crossSource) recordRuntimeFailure(script.name, source, targetQuality, { isBelow: true });
+    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, totalElapsed, musicInfo);
+    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, totalElapsed, musicInfo, crossExtra);
     console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ') 可播但未达 ' + reqLabel + '：' + note +
       '（耗时 ' + elapsedMs() + '），继续下一个音源');
     return { status: 'below' };
@@ -5672,6 +5784,66 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       if (result.status === 'hit' || result.status === 'budget' || result.status === 'cancelled') return result;
     }
     return lastResult;
+  };
+
+  const runCandidates = async (entries, targetQuality, phaseNote = '', options = {}) => {
+    const { active, cooled, hasRecentWinner } = prioritizeRuntimeEntries(entries, source, targetQuality, { playerRuntime });
+    if (cooled.length) {
+      console.warn('[luoxue] 运行期冷却跳过 ' + cooled.length + ' 个超时/失败源（' +
+        cooled.map((e) => e.script.name).join('、') + '）');
+    }
+    if (!playerRuntime || active.length <= 1) {
+      for (const entry of active) {
+        if (isCancelled() || deadline - Date.now() < 1000) break;
+        const result = await attemptEntry(entry, targetQuality, phaseNote, options);
+        if (result.status === 'hit') return result.hit;
+      }
+      return null;
+    }
+    let idx = 0;
+    while (idx < active.length) {
+      if (isCancelled() || deadline - Date.now() < 1000) break;
+      const waveSize = (idx === 0 && hasRecentWinner) ? 2 : PLAYER_RACE_CONCURRENCY;
+      const batch = [];
+      while (idx < active.length && batch.length < waveSize) {
+        const entry = active[idx++];
+        batch.push(entry);
+      }
+      if (!batch.length) continue;
+      if (batch.length === 1) {
+        const result = await attemptEntry(batch[0], targetQuality, phaseNote, options);
+        if (result.status === 'hit') return result.hit;
+        continue;
+      }
+      const winner = await new Promise((resolve) => {
+        let pending = batch.length;
+        let settled = false;
+        for (const entry of batch) {
+          attemptEntry(entry, targetQuality, phaseNote, { ...options, concurrent: true })
+            .then((result) => {
+              if (!settled && result && result.status === 'hit') {
+                settled = true;
+                resolve(result.hit);
+                return;
+              }
+              pending--;
+              if (!settled && pending === 0) {
+                settled = true;
+                resolve(null);
+              }
+            })
+            .catch(() => {
+              pending--;
+              if (!settled && pending === 0) {
+                settled = true;
+                resolve(null);
+              }
+            });
+        }
+      });
+      if (winner) return winner;
+    }
+    return null;
   };
 
   const runCrossFallback = async (script, nativeReason = '') => {
@@ -5855,12 +6027,9 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         console.warn('[luoxue] 自动回落：' + group.label + '（' + source + ' · ' + qualityLabel(group.tier) +
           '，按' + qualityLabel(group.tier) + '评分次序）：可尝试 ' + group.entries.length + ' 个（' +
           group.entries.map((entry) => entry.script.name).join(' → ') + '）');
-        for (const entry of group.entries) {
-          if (isCancelled()) return null;
-          if (deadline - Date.now() < 1000) break;
-          const result = await attemptEntry(entry, group.tier, group.label + '·' + qualityLabel(group.tier));
-          if (result.status === 'hit') return finishResolve(result.hit, group.label + '·' + qualityLabel(group.tier));
-          if (result.status === 'budget' || result.status === 'cancelled') break;
+        {
+          const hit = await runCandidates(group.entries, group.tier, group.label + '·' + qualityLabel(group.tier));
+          if (hit) return finishResolve(hit, group.label + '·' + qualityLabel(group.tier));
         }
         if (isCancelled()) return null;
         if (deadline - Date.now() < 1000) break;
@@ -5908,12 +6077,12 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
           console.warn('[luoxue] 自动回落：' + pendingEntries.length + ' 个源尚未检查完成，按顺序兜底尝试（' +
             pendingEntries.map((entry) => entry.script.name).join(' → ') + '）');
         }
-        for (const { tier, entry } of fallbackEntries) {
+        for (const tier of tierOrder) {
           if (isCancelled()) return null;
           if (deadline - Date.now() < 1000) break;
-          const result = await attemptEntry(entry, tier, '无路由顺序尝试', { acceptBelow: true });
-          if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(result.hit.type));
-          if (result.status === 'budget' || result.status === 'cancelled') break;
+          const entries = fallbackEntries.filter((item) => item.tier === tier).map((item) => item.entry);
+          const hit = await runCandidates(entries, tier, '无路由顺序尝试', { acceptBelow: true });
+          if (hit) return finishResolve(hit, '无路由顺序尝试 · ' + qualityLabel(hit.type));
         }
         if (!lastErrorText) lastErrorText = '自动模式无可用路由，已按顺序尝试全部音源仍未命中';
       } else {
@@ -5936,15 +6105,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   }
   console.warn('[luoxue] 固定档位取址开始：' + source + ' ' + qualityLabel(requested) + ' 不降级，按优先级可尝试 ' +
     plan.runnable.length + ' 个' + (plan.runnable.length ? '（' + plan.runnable.map((entry) => entry.script.name).join(' → ') + '）' : ''));
-  for (const entry of plan.runnable) {
-    if (isCancelled()) return null;
-    if (deadline - Date.now() < 1000) break;
-    const result = await attemptEntry(entry, requested, '固定 ' + qualityLabel(requested) + ' 不降级');
-    if (result.status === 'hit') {
-      return finishResolve(result.hit, '固定 ' + qualityLabel(requested) + ' 不降级');
-    }
-    if (result.status === 'budget' || result.status === 'cancelled') break;
-  }
+  const fixedHit = await runCandidates(plan.runnable, requested, '固定 ' + qualityLabel(requested) + ' 不降级');
+  if (fixedHit) return finishResolve(fixedHit, '固定 ' + qualityLabel(requested) + ' 不降级');
   if (isCancelled()) return null;
   const runnableNames = new Set(plan.runnable.map((entry) => entry.script.name));
   const pendingFallback = (plan.pending || []).filter((entry) => !runnableNames.has(entry.script.name));
@@ -5968,13 +6130,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (fallbackPlan.runnable.length) {
       console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
         ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));
-      for (const entry of fallbackPlan.runnable) {
-        if (isCancelled()) return null;
-        if (deadline - Date.now() < 1000) break;
-        const result = await attemptEntry(entry, requested, '无路由顺序尝试');
-        if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(requested));
-        if (result.status === 'budget' || result.status === 'cancelled') break;
-      }
+      const fallbackHit = await runCandidates(fallbackPlan.runnable, requested, '无路由顺序尝试');
+      if (fallbackHit) return finishResolve(fallbackHit, '无路由顺序尝试 · ' + qualityLabel(requested));
       if (!lastErrorText) lastErrorText = '固定档位无可用路由，已按顺序尝试全部音源仍未达标';
     }
   }
