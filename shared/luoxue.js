@@ -29,22 +29,73 @@ const TIMEOUT = 5000;
 const PLAYER_SOURCE_TIMEOUT = 3500;
 /** 播放器运行时小并发竞速批大小：同批并发探测，首个达标即刻返回 */
 const PLAYER_RACE_CONCURRENCY = 3;
-/** 运行期动态路由记忆（仅驻留当前会话内存，不修改 health.json） */
-const RUNTIME_HIT_TTL_MS = 15 * 60 * 1000;
-const RUNTIME_COOLDOWN_MS = 3 * 60 * 1000;
-const RUNTIME_MAX_COOLDOWN_MS = 10 * 60 * 1000;
-const RUNTIME_DEMOTE_MS = 3 * 60 * 1000;
+/** 运行期动态路由记忆（持久化在 luoxue/runtime-route-stats.json，跨重启保留，不自动删除） */
+const RUNTIME_STATS_FILE = 'luoxue/runtime-route-stats.json';
+const RUNTIME_COOLDOWN_MS = 5 * 60 * 1000;
+const RUNTIME_MAX_COOLDOWN_MS = 30 * 60 * 1000;
+const RUNTIME_DEMOTE_MS = 5 * 60 * 1000;
+const HARD_FAILURE_RE = /超时|timed?\s*out|aborted|x509|certificate|tls|ssl|no such host|lookup|econnrefused|econnreset|eof|network|网络请求失败|上游服务异常|upstream\s+http\s*5\d\d|\b50[0234]\b/i;
 const runtimeRouteStats = new Map();
+let runtimeStatsHydrated = false;
+
+function isHardFailureError(message) {
+  return HARD_FAILURE_RE.test(String(message || ''));
+}
 
 function runtimeRouteKey(scriptName, source, tier) {
   return `${String(scriptName || '')}\u0000${String(source || '')}\u0000${String(tier || '')}`;
 }
 
-export function resetRuntimeRouteStats() {
+function hydrateRuntimeRouteStats() {
+  if (runtimeStatsHydrated) return;
+  runtimeStatsHydrated = true;
+  const files = filesApi();
+  if (!files) return;
+  try {
+    const raw = files.readText(RUNTIME_STATS_FILE);
+    if (!raw || !raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    const entries = parsed && typeof parsed === 'object' ? parsed.entries : null;
+    if (!entries || typeof entries !== 'object') return;
+    for (const [key, stat] of Object.entries(entries)) {
+      if (!stat || typeof stat !== 'object') continue;
+      runtimeRouteStats.set(key, {
+        lastHitAt: Number(stat.lastHitAt) || 0,
+        lastElapsedMs: Number(stat.lastElapsedMs) || 0,
+        failStreak: Number(stat.failStreak) || 0,
+        belowStreak: Number(stat.belowStreak) || 0,
+        cooldownUntil: Number(stat.cooldownUntil) || 0,
+        demoteUntil: Number(stat.demoteUntil) || 0,
+      });
+    }
+  } catch (_) { /* ignore corrupted cache file */ }
+}
+
+function persistRuntimeRouteStats() {
+  const files = filesApi();
+  if (!files) return;
+  try {
+    const entries = {};
+    for (const [key, stat] of runtimeRouteStats.entries()) {
+      entries[key] = stat;
+    }
+    files.write(RUNTIME_STATS_FILE, JSON.stringify({ version: 1, entries }));
+  } catch (_) { /* persistence failure must not break playback */ }
+}
+
+export function resetRuntimeRouteStats({ clearDisk = false } = {}) {
   runtimeRouteStats.clear();
+  runtimeStatsHydrated = false;
+  if (clearDisk) {
+    const files = filesApi();
+    try {
+      if (files) files.write(RUNTIME_STATS_FILE, JSON.stringify({ version: 1, entries: {} }));
+    } catch (_) { /* ignore */ }
+  }
 }
 
 function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
+  hydrateRuntimeRouteStats();
   const key = runtimeRouteKey(scriptName, source, tier);
   const now = Date.now();
   const prev = runtimeRouteStats.get(key) || {};
@@ -57,9 +108,11 @@ function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
     cooldownUntil: 0,
     demoteUntil: 0,
   });
+  persistRuntimeRouteStats();
 }
 
-function recordRuntimeFailure(scriptName, source, tier, { isTimeout = false, isBelow = false } = {}) {
+function recordRuntimeFailure(scriptName, source, tier, { immediateCool = false, isBelow = false } = {}) {
+  hydrateRuntimeRouteStats();
   const key = runtimeRouteKey(scriptName, source, tier);
   const now = Date.now();
   const prev = runtimeRouteStats.get(key) || {};
@@ -70,29 +123,32 @@ function recordRuntimeFailure(scriptName, source, tier, { isTimeout = false, isB
       belowStreak,
       demoteUntil: belowStreak >= 2 ? now + RUNTIME_DEMOTE_MS : (prev.demoteUntil || 0),
     });
+    persistRuntimeRouteStats();
     return;
   }
   const failStreak = (prev.failStreak || 0) + 1;
-  const shouldCool = isTimeout || failStreak >= 2;
+  const shouldCool = immediateCool || failStreak >= 2;
   const backoff = Math.min(RUNTIME_MAX_COOLDOWN_MS, RUNTIME_COOLDOWN_MS * Math.pow(2, Math.max(0, failStreak - 1)));
   runtimeRouteStats.set(key, {
     ...prev,
     failStreak,
     cooldownUntil: shouldCool ? now + backoff : (prev.cooldownUntil || 0),
   });
+  persistRuntimeRouteStats();
 }
 
 /**
- * Prioritize candidates using live session performance:
- * 1) Recently successful sources (within 15 min) promoted first, fastest first (even multiBackend).
+ * Prioritize candidates using persisted runtime performance:
+ * 1) Known working sources promoted first, fastest first (persisted across restarts without expiry).
  * 2) Normal unproven sources in their original routing-table order.
  * 3) Demoted sources (repeatedly returned lower bitrate than requested).
- * 4) Cooled sources (timed out or consecutive failures) skipped unless all sources are cooled.
+ * 4) Cooled sources (timed out, TLS/DNS/5xx hard errors, or consecutive failures) skipped unless all sources are cooled.
  */
 export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime = true, now = Date.now() } = {}) {
   if (!playerRuntime || !Array.isArray(entries) || entries.length <= 1) {
     return { active: Array.isArray(entries) ? entries : [], cooled: [], hasRecentWinner: false };
   }
+  hydrateRuntimeRouteStats();
   const recentWinners = [];
   const normal = [];
   const demoted = [];
@@ -108,7 +164,7 @@ export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime 
       demoted.push(entry);
       continue;
     }
-    if (stat && stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS) {
+    if (stat && stat.lastHitAt > 0) {
       recentWinners.push({ entry, elapsed: stat.lastElapsedMs || 99999, hitAt: stat.lastHitAt });
       continue;
     }
@@ -2383,8 +2439,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     } catch (e) {
       const message = cleanErrorText(e);
       lastErrorText = message;
-      const isTimeout = /超时|timed?\s*out|aborted/i.test(message);
-      if (playerRuntime) recordRuntimeFailure(script.name, source, targetQuality, { isTimeout });
+      if (playerRuntime) recordRuntimeFailure(script.name, source, targetQuality, { immediateCool: isHardFailureError(message) });
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
       return { status: 'failed' };
     }
@@ -2408,8 +2463,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     });
     if (!probe.ok) {
       lastErrorText = probe.error;
-      const isTimeout = /超时|timed?\s*out|aborted/i.test(String(probe.error || ''));
-      if (playerRuntime) recordRuntimeFailure(script.name, source, targetQuality, { isTimeout });
+      if (playerRuntime) recordRuntimeFailure(script.name, source, targetQuality, { immediateCool: isHardFailureError(probe.error) });
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
         probe.error + '，尝试下一个音源');
       return { status: 'failed' };
