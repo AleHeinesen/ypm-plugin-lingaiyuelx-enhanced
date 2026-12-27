@@ -5,6 +5,7 @@ import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
 import * as accounts from '../../shared/accounts.js';
 const store = scoped('qq');
 import { t } from './i18n.js';
+import { getHost } from '../../shared/host-context.js';
 
 export const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 export function fail(code, message, retryable = false) { throw Object.assign(new Error(t(message)), { code, retryable }); }
@@ -58,7 +59,7 @@ export function syncActiveQQSession() {
 }
 export function guid() {
   let value = store.get('guid');
-  if (!value) { value = host.crypto.md5(`${Date.now()}:${Math.random()}`); store.set('guid', value); }
+  if (!value) { value = getHost().crypto.md5(`${Date.now()}:${Math.random()}`); store.set('guid', value); }
   return value;
 }
 

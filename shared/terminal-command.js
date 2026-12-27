@@ -1,8 +1,12 @@
 // 生成可直接粘贴到系统终端的日志查看命令，不依赖 Node，也不启动本机程序。
 // 命令运行由用户手动在终端完成，插件只负责写入刷新脚本并复制命令。
+import { getHost } from './host-context.js';
+
+// 在无 vm 的 fail-closed 执行前会移除 globalThis.process；这里提前捕获平台信息。
+const fallbackPlatform = typeof process !== 'undefined' && process ? process.platform : '';
 
 function hostApi() {
-  return typeof host !== 'undefined' ? host : null;
+  return getHost() || null;
 }
 
 export function normalizeHostPlatform(value) {
@@ -15,8 +19,7 @@ export function normalizeHostPlatform(value) {
 
 function currentPlatform() {
   const api = hostApi();
-  const fallback = typeof process !== 'undefined' && process ? process.platform : '';
-  return normalizeHostPlatform(api?.platform || fallback);
+  return normalizeHostPlatform(api?.platform || fallbackPlatform);
 }
 
 function trimEnd(value) {

@@ -5,6 +5,8 @@
 // 一起报未登录）。files 每次读盘、读改写在同一同步段完成，不存在旧内存表回写问题。
 // 旧存储里的凭据键只在凭据文件不存在时一次性迁入，文件一旦存在（哪怕为空）就不再回读旧键，
 // 避免退出登录后又从旧存储里复活。无 host.files 的老宿主回落 host.storage 旧行为。
+import { getHost } from './host-context.js';
+
 const FILE = 'credentials.json';
 const LEGACY_KEYS = [
   'p:core:accounts:qq', 'p:core:active:qq',
@@ -18,14 +20,16 @@ let cacheText = null;
 let seeded = false;
 
 function filesApi() {
-  return typeof host !== 'undefined' && host.files &&
+  const host = getHost();
+  return host && host.files &&
     typeof host.files.readText === 'function' && typeof host.files.write === 'function'
     ? host.files : null;
 }
 
 function legacyGet(key) {
   try {
-    return typeof host !== 'undefined' && host.storage ? host.storage.get(key) : undefined;
+    const host = getHost();
+    return host && host.storage ? host.storage.get(key) : undefined;
   } catch (_) {
     return undefined;
   }
@@ -94,8 +98,11 @@ export function credGet(key) {
 export function credSet(key, value) {
   if (!filesApi()) {
     try {
-      if (value === undefined) host.storage.remove(key);
-      else host.storage.set(key, value);
+      const host = getHost();
+      if (host && host.storage) {
+        if (value === undefined) host.storage.remove(key);
+        else host.storage.set(key, value);
+      }
     } catch (_) { /* 老宿主无存储时按未登录处理 */ }
     return;
   }

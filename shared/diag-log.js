@@ -1,16 +1,21 @@
 // 将插件运行期 console 输出同步写入 files/logs/diagnostics.log，
 // 供控制台查看；宿主自带的诊断日志只在宿主内存，插件无法直接读取。
 import { unmaskText } from './unmask.js';
+import { getHost } from './host-context.js';
 
 const LOG_FILE = 'logs/diagnostics.log';
 const MAX_CHARS = 256 * 1024;
 const MAX_MESSAGE = 16 * 1024;
 const FLUSH_DELAY_MS = 250;
-const hostApi = typeof host !== 'undefined' ? host : (globalThis.host || null);
-const isConsoleRuntime = Boolean(hostApi && hostApi.__console === true);
 const live = { pending: '', timer: null };
 
+function isConsoleRuntime() {
+  const hostApi = getHost();
+  return Boolean(hostApi && hostApi.__console === true);
+}
+
 function filesApi() {
+  const hostApi = getHost();
   return hostApi && hostApi.files &&
     typeof hostApi.files.readText === 'function' &&
     typeof hostApi.files.write === 'function'
@@ -99,11 +104,11 @@ function appendEntry(prefix, message, detail = '') {
 }
 
 export function markDiagnostic(event, message = '', detail = '') {
-  if (isConsoleRuntime) return;
+  if (isConsoleRuntime()) return;
   appendEntry('lifecycle/' + String(event || 'event'), message, detail);
 }
 
-if (!isConsoleRuntime && typeof globalThis.console === 'object' && globalThis.console) {
+if (!isConsoleRuntime() && typeof globalThis.console === 'object' && globalThis.console) {
   const native = globalThis.console;
   const wrap = (level) => {
     const original = typeof native[level] === 'function' ? native[level] : null;

@@ -111,6 +111,19 @@ const originalVmModule = getVmModule();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// fail-closed 路径会从 globalThis 移除宿主能力；测试在 finally 恢复，避免影响其他用例。
+function snapshotIsolatedGlobals() {
+  const names = ['host', 'process', 'require', 'module', 'exports', '__dirname', '__filename', 'global', 'Buffer', 'setImmediate', 'clearImmediate'];
+  const saved = new Map();
+  for (const name of names) saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  return () => {
+    for (const [name, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else { try { delete globalThis[name]; } catch (_) { /* ignore */ } }
+    }
+  };
+}
+
 function resetAll() {
   globalThis.host.__console = true;
   try { luoxue.clearScripts(); } catch (_) { /* ignore */ }
@@ -546,10 +559,12 @@ test('无 realm fail-closed：旧 handler 未 settle 时新请求等待旧 raw s
   lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
 })();`;
   fetchImpl = async (url) => (url === OLD_URL || url === NEW_URL ? jsonRes({ ok: true }) : jsonRes({ error: 'unexpected' }, 500));
+  const restoreGlobals = snapshotIsolatedGlobals();
+  const testHost = globalThis.host;
   try {
     await importSource(name, script);
     const entry = (await luoxue.getLoadedSources()).find((item) => item.name === name);
-    globalThis.host.__console = false;
+    testHost.__console = false;
     const info = makeInfo('R8FC1');
     globalThis.__r8Phase = 'old';
     const c1 = new AbortController();
@@ -569,6 +584,7 @@ test('无 realm fail-closed：旧 handler 未 settle 时新请求等待旧 raw s
     assert.equal(fetchLog.filter((u) => u === OLD_URL).length, 0);
     assert.equal(fetchLog.filter((u) => u === NEW_URL).length, 1);
   } finally {
+    restoreGlobals();
     setVmModuleForTest(originalVmModule);
     setAsyncLocalStorageForTest(originalStorage);
   }
@@ -600,10 +616,12 @@ test('无 realm fail-closed：旧 handler 永不 settle 时新请求明确隔离
   lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
 })();`;
   fetchImpl = async (url) => (url === OLD_URL || url === NEW_URL ? jsonRes({ ok: true }) : jsonRes({ error: 'unexpected' }, 500));
+  const restoreGlobals = snapshotIsolatedGlobals();
+  const testHost = globalThis.host;
   try {
     await importSource(name, script);
     const entry = (await luoxue.getLoadedSources()).find((item) => item.name === name);
-    globalThis.host.__console = false;
+    testHost.__console = false;
     const info = makeInfo('R8FC2');
     globalThis.__r8Phase = 'old';
     const c1 = new AbortController();
@@ -626,6 +644,7 @@ test('无 realm fail-closed：旧 handler 永不 settle 时新请求明确隔离
     assert.equal(globalThis.__r8InitRuns, 1, 'fail-closed 不得重新执行脚本');
     assert.equal(fetchLog.length, 0, '旧/新请求均不得发出真实 fetch');
   } finally {
+    restoreGlobals();
     setVmModuleForTest(originalVmModule);
     setAsyncLocalStorageForTest(originalStorage);
   }
