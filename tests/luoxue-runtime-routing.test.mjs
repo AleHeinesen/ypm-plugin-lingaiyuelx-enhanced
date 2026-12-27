@@ -18,6 +18,7 @@ globalThis.host = {
   files: {
     readText: (name) => files.get(name) ?? '',
     write: (name, text) => files.set(name, text),
+    remove: (name) => files.delete(name),
   },
   cache: { invalidate: () => {} },
   crypto: { md5: (text) => 'md5:' + String(text).length },
@@ -71,14 +72,14 @@ test('isHardRuntimeError distinguishes transport/TLS/DNS/5xx failures from per-s
   assert.equal(luoxue.isHardRuntimeError('音频只有 25 秒（歌曲约 221 秒），是试听或截断片段'), false);
 });
 
-test('sliding pool launches 5th source immediately without waiting for slow siblings, cools hard errors on first fail, and persists stats across restart', async () => {
+test('sliding pool launches 5th source immediately, persists learned winners permanently without time expiry, and clears on clearRuntimeRouteCache', async () => {
   storage.clear();
   files.clear();
   luoxue.resetRuntimeRouteStats();
 
   // 5 sources (> pool concurrency 4):
   // #1 hangs 600ms, #2 fails fast with TLS expired cert, #3 fails fast with DNS no such host,
-  // #4 fails fast with soft per-song miss, #5 wins immediately once a slot opens!
+  // #4 fails fast with soft per-song miss, #5 wins immediately once a slot opens.
   files.set('luoxue/scripts.json', JSON.stringify({
     order: ['SlowHang', 'TlsDead', 'DnsDead', 'SoftMiss', 'FastFifth'],
     scripts: [
@@ -103,46 +104,48 @@ test('sliding pool launches 5th source immediately without waiting for slow sibl
   assert.ok(hit, 'expected sliding pool to hit 5th source immediately');
   assert.equal(hit.from, 'FastFifth');
   assert.ok(elapsed < 300, `expected sliding pool to bypass 600ms SlowHang (<300ms), took ${elapsed}ms`);
+  assert.ok(files.has('luoxue/route-learning.json'), 'expected route learning to persist in luoxue/route-learning.json');
 
-  // Simulate full plugin restart: wipe in-memory map and rehydrate from persisted host.storage.
+  // Simulate full plugin restart immediately: cooled hard errors stay cooled, FastFifth pinned #1.
   luoxue.reloadRuntimeRouteStatsForTest();
+  const entries = [
+    { script: { name: 'SlowHang' }, type: '320k' },
+    { script: { name: 'TlsDead' }, type: '320k' },
+    { script: { name: 'DnsDead' }, type: '320k' },
+    { script: { name: 'SoftMiss' }, type: '320k' },
+    { script: { name: 'FastFifth' }, type: '320k' },
+  ];
 
-  const prioritized = luoxue.prioritizeRuntimeEntries(
-    [
-      { script: { name: 'SlowHang' }, type: '320k' },
-      { script: { name: 'TlsDead' }, type: '320k' },
-      { script: { name: 'DnsDead' }, type: '320k' },
-      { script: { name: 'SoftMiss' }, type: '320k' },
-      { script: { name: 'FastFifth' }, type: '320k' },
-    ],
-    'tx',
-    '320k',
-    { playerRuntime: true },
-  );
+  const immediate = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', {
+    playerRuntime: true,
+    trackId: '001qAPtO0UmP4c',
+  });
+  assert.equal(immediate.hasRecentWinner, true);
+  assert.equal(immediate.active[0].script.name, 'FastFifth');
+  assert.deepEqual(immediate.cooled.map((e) => e.script.name).sort(), ['DnsDead', 'TlsDead']);
+  assert.ok(immediate.active.some((e) => e.script.name === 'SoftMiss'));
 
-  // FastFifth must still be promoted first after restart.
-  assert.equal(prioritized.hasRecentWinner, true);
-  assert.equal(prioritized.active[0].script.name, 'FastFifth');
-  // TlsDead & DnsDead must be cooled immediately on their first hard error (and persisted).
-  assert.deepEqual(
-    prioritized.cooled.map((e) => e.script.name).sort(),
-    ['DnsDead', 'TlsDead'],
-  );
-  // SoftMiss (single per-song miss) must NOT be cooled on its first failure.
-  assert.ok(prioritized.active.some((e) => e.script.name === 'SoftMiss'));
-});
+  // Simulate 30 days later after another restart: short cooldowns have expired so recovered
+  // sources can be retried, while FastFifth remains permanently learned at #1 (no time expiry).
+  luoxue.reloadRuntimeRouteStatsForTest();
+  const thirtyDaysLater = Date.now() + 30 * 24 * 60 * 60 * 1000;
+  const later = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', {
+    playerRuntime: true,
+    trackId: '001qAPtO0UmP4c',
+    now: thirtyDaysLater,
+  });
+  assert.equal(later.hasRecentWinner, true);
+  assert.equal(later.active[0].script.name, 'FastFifth');
+  assert.equal(later.cooled.length, 0);
 
-test('prioritizeRuntimeEntries falls back to cooled sources if every candidate is cooled', () => {
-  luoxue.resetRuntimeRouteStats();
-  const res = luoxue.prioritizeRuntimeEntries(
-    [
-      { script: { name: 'A' }, type: '320k' },
-      { script: { name: 'B' }, type: '320k' },
-    ],
-    'tx',
-    '320k',
-    { playerRuntime: true },
-  );
-  assert.deepEqual(res.active.map((e) => e.script.name), ['A', 'B']);
-  assert.equal(res.cooled.length, 0);
+  // Manual cache clear resets both memory and disk file cleanly.
+  luoxue.clearRuntimeRouteCache();
+  assert.equal(files.has('luoxue/route-learning.json'), false);
+  luoxue.reloadRuntimeRouteStatsForTest();
+  const afterClear = luoxue.prioritizeRuntimeEntries(entries, 'tx', '320k', {
+    playerRuntime: true,
+    trackId: '001qAPtO0UmP4c',
+  });
+  assert.equal(afterClear.hasRecentWinner, false);
+  assert.equal(afterClear.active[0].script.name, 'SlowHang');
 });

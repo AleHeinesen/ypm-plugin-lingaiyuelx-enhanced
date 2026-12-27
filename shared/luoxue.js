@@ -79,75 +79,136 @@ const PLAYER_SOURCE_TIMEOUT = 3000;
 const PLAYER_MULTIBACKEND_TIMEOUT = 5500;
 /** 播放器运行时滑动并发池上限：空出槽位立即补位，不再被慢源卡批次 */
 const PLAYER_POOL_CONCURRENCY = 4;
-/** 运行期动态路由记忆（持久化到插件 storage 缓存，不修改 health.json） */
-const RUNTIME_STATS_KEY = 'runtimeRouteStats';
-const RUNTIME_STATS_LIMIT = 120;
-const RUNTIME_HIT_TTL_MS = 2 * 60 * 60 * 1000;
+/** 运行期动态路由学习表（永久持久化在 luoxue/route-learning.json，不按时间过期，仅随用户清理缓存清空） */
+const ROUTE_LEARNING_FILE = 'luoxue/route-learning.json';
+const LEGACY_RUNTIME_STATS_KEY = 'runtimeRouteStats';
+const TRACK_WINNER_LIMIT = 20000;
 const RUNTIME_COOLDOWN_MS = 3 * 60 * 1000;
 const RUNTIME_MAX_COOLDOWN_MS = 10 * 60 * 1000;
 const RUNTIME_DEMOTE_MS = 5 * 60 * 1000;
 const runtimeRouteStats = new Map();
+const trackRouteWinners = new Map();
 let runtimeStatsLoaded = false;
 
 function runtimeRouteKey(scriptName, source, tier) {
   return `${String(scriptName || '')}\u0000${String(source || '')}\u0000${String(tier || '')}`;
 }
 
+function trackRouteKey(source, trackId, tier) {
+  const id = String(trackId || '').trim();
+  if (!id) return '';
+  return `${String(source || '')}\u0000${id}\u0000${String(tier || '')}`;
+}
+
 function hydrateRuntimeRouteStats(now = Date.now()) {
   if (runtimeStatsLoaded) return;
   runtimeStatsLoaded = true;
+  let parsed = null;
+  let migratedLegacy = false;
   try {
-    const saved = store.get(RUNTIME_STATS_KEY);
-    if (!saved || typeof saved !== 'object') return;
-    for (const [key, value] of Object.entries(saved)) {
-      if (!value || typeof value !== 'object') continue;
-      const lastHitAt = Number(value.lastHitAt) || 0;
-      const cooldownUntil = Math.min(Number(value.cooldownUntil) || 0, now + RUNTIME_MAX_COOLDOWN_MS);
-      const demoteUntil = Math.min(Number(value.demoteUntil) || 0, now + RUNTIME_DEMOTE_MS);
-      const hitFresh = lastHitAt > 0 && now - lastHitAt < RUNTIME_HIT_TTL_MS;
-      if (!hitFresh && cooldownUntil <= now && demoteUntil <= now) continue;
-      runtimeRouteStats.set(key, {
-        lastHitAt: hitFresh ? lastHitAt : 0,
-        lastElapsedMs: Math.max(1, Number(value.lastElapsedMs) || 1),
-        failStreak: cooldownUntil > now ? Math.max(0, Number(value.failStreak) || 0) : 0,
-        belowStreak: demoteUntil > now ? Math.max(0, Number(value.belowStreak) || 0) : 0,
-        cooldownUntil: cooldownUntil > now ? cooldownUntil : 0,
-        demoteUntil: demoteUntil > now ? demoteUntil : 0,
-      });
+    const files = filesApi();
+    const raw = files ? files.readText(ROUTE_LEARNING_FILE) : '';
+    if (raw && raw.trim()) {
+      parsed = JSON.parse(raw);
     }
   } catch (_) { /* 缓存损坏时按空表处理 */ }
+  if (!parsed || typeof parsed !== 'object') {
+    try {
+      const legacy = store.get(LEGACY_RUNTIME_STATS_KEY);
+      if (legacy && typeof legacy === 'object') {
+        parsed = { version: 1, sources: legacy, tracks: {} };
+        migratedLegacy = true;
+      }
+    } catch (_) { /* 忽略旧缓存异常 */ }
+  }
+  if (!parsed || typeof parsed !== 'object') return;
+  const savedSources = parsed.sources && typeof parsed.sources === 'object' ? parsed.sources : {};
+  for (const [key, value] of Object.entries(savedSources)) {
+    if (!value || typeof value !== 'object') continue;
+    const lastHitAt = Number(value.lastHitAt) || 0;
+    const hitCount = Math.max(lastHitAt > 0 ? 1 : 0, Number(value.hitCount) || 0);
+    const cooldownUntil = Math.min(Number(value.cooldownUntil) || 0, now + RUNTIME_MAX_COOLDOWN_MS);
+    const demoteUntil = Math.min(Number(value.demoteUntil) || 0, now + RUNTIME_DEMOTE_MS);
+    const lastElapsedMs = Math.max(1, Number(value.lastElapsedMs) || 1);
+    const avgElapsedMs = Math.max(1, Number(value.avgElapsedMs) || lastElapsedMs);
+    // Learned winners (hitCount > 0) are retained permanently without time expiry.
+    if (hitCount <= 0 && cooldownUntil <= now && demoteUntil <= now) continue;
+    runtimeRouteStats.set(key, {
+      lastHitAt,
+      hitCount,
+      lastElapsedMs,
+      avgElapsedMs,
+      failStreak: cooldownUntil > now ? Math.max(0, Number(value.failStreak) || 0) : 0,
+      belowStreak: demoteUntil > now ? Math.max(0, Number(value.belowStreak) || 0) : 0,
+      cooldownUntil: cooldownUntil > now ? cooldownUntil : 0,
+      demoteUntil: demoteUntil > now ? demoteUntil : 0,
+    });
+  }
+  const savedTracks = parsed.tracks && typeof parsed.tracks === 'object' ? parsed.tracks : {};
+  for (const [key, value] of Object.entries(savedTracks)) {
+    if (!value || typeof value !== 'object' || !value.from) continue;
+    trackRouteWinners.set(key, {
+      from: String(value.from),
+      at: Number(value.at) || 0,
+      elapsedMs: Math.max(1, Number(value.elapsedMs) || 1),
+    });
+  }
+  if (migratedLegacy) {
+    persistRuntimeRouteStats(now);
+    try { store.remove(LEGACY_RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+  }
 }
 
 function persistRuntimeRouteStats(now = Date.now()) {
   try {
-    const entries = [];
+    const sourcesOut = {};
     for (const [key, stat] of runtimeRouteStats.entries()) {
-      const hitFresh = stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS;
+      const hasWins = (Number(stat.hitCount) || 0) > 0 || (Number(stat.lastHitAt) || 0) > 0;
       const cooled = stat.cooldownUntil > now;
       const demoted = stat.demoteUntil > now;
-      if (!hitFresh && !cooled && !demoted) {
+      if (!hasWins && !cooled && !demoted) {
         runtimeRouteStats.delete(key);
         continue;
       }
-      const freshness = Math.max(stat.lastHitAt || 0, stat.cooldownUntil || 0, stat.demoteUntil || 0);
-      entries.push([key, stat, freshness]);
+      sourcesOut[key] = stat;
     }
-    entries.sort((a, b) => b[2] - a[2]);
-    const trimmed = entries.slice(0, RUNTIME_STATS_LIMIT);
-    const out = {};
-    for (const [key, stat] of trimmed) out[key] = stat;
-    store.set(RUNTIME_STATS_KEY, out);
+    while (trackRouteWinners.size > TRACK_WINNER_LIMIT) {
+      const oldest = trackRouteWinners.keys().next().value;
+      trackRouteWinners.delete(oldest);
+    }
+    const tracksOut = {};
+    for (const [key, value] of trackRouteWinners.entries()) tracksOut[key] = value;
+    const payload = JSON.stringify({ version: 1, sources: sourcesOut, tracks: tracksOut });
+    const files = filesApi();
+    if (files) {
+      files.write(ROUTE_LEARNING_FILE, payload);
+    } else {
+      store.set(LEGACY_RUNTIME_STATS_KEY, sourcesOut);
+    }
   } catch (_) { /* 忽略持久化写入失败 */ }
 }
 
-export function resetRuntimeRouteStats() {
+export function clearRuntimeRouteCache() {
   runtimeRouteStats.clear();
+  trackRouteWinners.clear();
   runtimeStatsLoaded = true;
-  try { store.remove(RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+  try {
+    const files = filesApi();
+    if (files) {
+      if (typeof files.remove === 'function') files.remove(ROUTE_LEARNING_FILE);
+      else files.write(ROUTE_LEARNING_FILE, '');
+    }
+  } catch (_) { /* 忽略 */ }
+  try { store.remove(LEGACY_RUNTIME_STATS_KEY); } catch (_) { /* 忽略 */ }
+}
+
+export function resetRuntimeRouteStats() {
+  clearRuntimeRouteCache();
 }
 
 export function reloadRuntimeRouteStatsForTest() {
   runtimeRouteStats.clear();
+  trackRouteWinners.clear();
   runtimeStatsLoaded = false;
 }
 
@@ -162,20 +223,30 @@ export function isHardRuntimeError(message) {
   return /超时|timed?\s*out|aborted|x509|certificate|tls:|ssl|no such host|enotfound|eai_again|dns|connection refused|econnrefused|econnreset|ehostunreach|enetunreach|broken pipe|socket hang up|\beof\b|fetch failed|http\s*50[0234]|状态\s*50[0234]|上游服务异常|网络请求失败/i.test(text);
 }
 
-function recordRuntimeHit(scriptName, source, tier, elapsedMs) {
+function recordRuntimeHit(scriptName, source, tier, elapsedMs, trackId = '') {
   const now = Date.now();
   hydrateRuntimeRouteStats(now);
   const key = runtimeRouteKey(scriptName, source, tier);
   const prev = runtimeRouteStats.get(key) || {};
+  const elapsed = Math.max(1, Number(elapsedMs) || 1);
+  const prevAvg = Number(prev.avgElapsedMs) || 0;
+  const avgElapsedMs = prevAvg > 0 ? Math.round(prevAvg * 0.6 + elapsed * 0.4) : elapsed;
   runtimeRouteStats.set(key, {
     ...prev,
     lastHitAt: now,
-    lastElapsedMs: Math.max(1, Number(elapsedMs) || 1),
+    hitCount: (Number(prev.hitCount) || 0) + 1,
+    lastElapsedMs: elapsed,
+    avgElapsedMs,
     failStreak: 0,
     belowStreak: 0,
     cooldownUntil: 0,
     demoteUntil: 0,
   });
+  const tKey = trackRouteKey(source, trackId, tier);
+  if (tKey) {
+    trackRouteWinners.delete(tKey);
+    trackRouteWinners.set(tKey, { from: String(scriptName || ''), at: now, elapsedMs: elapsed });
+  }
   persistRuntimeRouteStats(now);
 }
 
@@ -206,18 +277,23 @@ function recordRuntimeFailure(scriptName, source, tier, { isHard = false, isBelo
 }
 
 /**
- * Prioritize candidates using persisted + live session performance:
- * 1) Recently successful sources (within 2h) promoted first, fastest first (even multiBackend).
- * 2) Normal unproven sources in their original routing-table order.
+ * Prioritize candidates using permanently persisted route learning (no time expiry on winners):
+ * 0) Exact per-track winner for (source, trackId, tier) pinned #1 unless currently cooled.
+ * 1) Permanently learned winning sources for (source, tier), fastest EWMA latency first.
+ * 2) Unproven sources in their original routing-table order.
  * 3) Demoted sources (repeatedly returned lower bitrate than requested).
  * 4) Cooled sources (hard errors or consecutive failures) skipped unless all sources are cooled.
  */
-export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime = true, now = Date.now() } = {}) {
+export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime = true, trackId = '', now = Date.now() } = {}) {
   if (!playerRuntime || !Array.isArray(entries) || entries.length <= 1) {
     return { active: Array.isArray(entries) ? entries : [], cooled: [], hasRecentWinner: false };
   }
   hydrateRuntimeRouteStats(now);
-  const recentWinners = [];
+  const tKey = trackRouteKey(source, trackId, tier);
+  const trackHint = tKey ? trackRouteWinners.get(tKey) : null;
+  const pinnedName = trackHint?.from || '';
+  let pinnedEntry = null;
+  const learnedWinners = [];
   const normal = [];
   const demoted = [];
   const cooled = [];
@@ -228,18 +304,31 @@ export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime 
       cooled.push({ entry, until: stat.cooldownUntil });
       continue;
     }
+    if (pinnedName && name === pinnedName && !pinnedEntry) {
+      pinnedEntry = entry;
+      continue;
+    }
     if (stat && stat.demoteUntil > now) {
       demoted.push(entry);
       continue;
     }
-    if (stat && stat.lastHitAt > 0 && now - stat.lastHitAt < RUNTIME_HIT_TTL_MS) {
-      recentWinners.push({ entry, elapsed: stat.lastElapsedMs || 99999, hitAt: stat.lastHitAt });
+    if (stat && ((Number(stat.hitCount) || 0) > 0 || (Number(stat.lastHitAt) || 0) > 0)) {
+      learnedWinners.push({
+        entry,
+        elapsed: Number(stat.avgElapsedMs) || Number(stat.lastElapsedMs) || 99999,
+        hitAt: Number(stat.lastHitAt) || 0,
+      });
       continue;
     }
     normal.push(entry);
   }
-  recentWinners.sort((a, b) => (a.elapsed - b.elapsed) || (b.hitAt - a.hitAt));
-  const active = [...recentWinners.map((x) => x.entry), ...normal, ...demoted];
+  learnedWinners.sort((a, b) => (a.elapsed - b.elapsed) || (b.hitAt - a.hitAt));
+  const active = [
+    ...(pinnedEntry ? [pinnedEntry] : []),
+    ...learnedWinners.map((x) => x.entry),
+    ...normal,
+    ...demoted,
+  ];
   if (!active.length && cooled.length) {
     // Fail-safe: if every source is cooled, retry oldest-cooled first rather than returning empty.
     cooled.sort((a, b) => a.until - b.until);
@@ -248,7 +337,7 @@ export function prioritizeRuntimeEntries(entries, source, tier, { playerRuntime 
   return {
     active,
     cooled: cooled.map((x) => x.entry),
-    hasRecentWinner: recentWinners.length > 0,
+    hasRecentWinner: Boolean(pinnedEntry) || learnedWinners.length > 0,
   };
 }
 let scriptAttemptTimeoutMs = TIMEOUT;
@@ -5830,7 +5919,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const actualLabel = probe.actualLabel || qualityLabel(actualType);
     const totalElapsed = Date.now() - startedAt;
     if (satisfies || options.acceptBelow) {
-      if (playerRuntime && !context.crossSource && satisfies) recordRuntimeHit(script.name, source, targetQuality, totalElapsed);
+      const trackId = String(musicInfo?.id || musicInfo?.songmid || musicInfo?.rid || '');
+      if (playerRuntime && !context.crossSource && satisfies) recordRuntimeHit(script.name, source, targetQuality, totalElapsed, trackId);
       recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, totalElapsed, musicInfo, crossExtra);
       console.warn('[luoxue] 「' + script.name + '」命中 ' + effectiveSource + ': ' +
         (effectiveInfo.name || '') + ' (id=' + (effectiveInfo.id || '') + ')' +
@@ -5864,7 +5954,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   };
 
   const runCandidates = async (entries, targetQuality, phaseNote = '', options = {}) => {
-    const { active, cooled, hasRecentWinner } = prioritizeRuntimeEntries(entries, source, targetQuality, { playerRuntime });
+    const trackId = String(musicInfo?.id || musicInfo?.songmid || musicInfo?.rid || '');
+    const { active, cooled, hasRecentWinner } = prioritizeRuntimeEntries(entries, source, targetQuality, { playerRuntime, trackId });
     if (cooled.length) {
       console.warn('[luoxue] 运行期冷却跳过 ' + cooled.length + ' 个故障/超时源（' +
         cooled.map((e) => e.script.name).join('、') + '）');
