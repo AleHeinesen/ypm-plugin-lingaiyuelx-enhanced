@@ -19,6 +19,32 @@ const ORDER_TOO_LONG_KEY = '这个歌单共 {count} 首，超过一万首暂不�
 const orderTooLong = (count) => t(ORDER_TOO_LONG_KEY, { count: Number(count) || NETEASE_PLAYLIST_MAX });
 // 评论一页 20 条，和宿主评论页滚动加载的节奏一致。
 const COMMENT_PAGE = 20;
+// 发现页沿用原有 8 个歌单快捷分类，完整分类收进「更多分类」分组。
+const BROWSE_CATEGORIES = ["全部", "华语", "欧美", "日语", "韩语", "轻音乐", "古典", "电子"];
+const QUICK_CATEGORIES = ["全部", "流行", "摇滚", "民谣", "电子", "说唱", "爵士", "古风", "轻音乐", "古典"];
+const CATEGORY_GROUPS = [
+  { title: "语种", options: ["华语", "欧美", "日语", "韩语", "粤语", "小语种"] },
+  { title: "风格", options: ["流行", "摇滚", "民谣", "电子", "舞曲", "说唱", "轻音乐", "爵士", "乡村", "R&B/Soul", "古典", "民族", "英伦", "金属", "朋克", "蓝调", "雷鬼", "世界音乐", "拉丁", "New Age", "古风", "后摇", "Bossa Nova"] },
+  { title: "场景", options: ["清晨", "夜晚", "学习", "工作", "午休", "下午茶", "地铁", "驾车", "运动", "旅行", "散步", "酒吧"] },
+  { title: "情感", options: ["怀旧", "清新", "浪漫", "伤感", "治愈", "放松", "孤独", "感动", "兴奋", "快乐", "安静", "思念"] },
+  { title: "主题", options: ["综艺", "影视原声", "ACG", "儿童", "校园", "游戏", "70后", "80后", "90后", "网络歌曲", "KTV", "经典", "翻唱", "吉他", "钢琴", "器乐", "榜单", "00后"] },
+];
+const ALBUM_AREAS = [
+  { code: "ALL", title: "全部" },
+  { code: "ZH", title: "华语" },
+  { code: "EA", title: "欧美" },
+  { code: "JP", title: "日本" },
+  { code: "KR", title: "韩国" },
+];
+const ARTIST_AREAS = [
+  { code: "1", title: "华语" },
+  { code: "2", title: "欧美" },
+  { code: "4", title: "日本" },
+  { code: "3", title: "韩国" },
+];
+const NEW_ALBUM_PAGE = 20;
+const HIGHQUALITY_PAGE = 30;
+const ARTIST_PAGE = 20;
 const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
@@ -1022,7 +1048,7 @@ export async function home() {
   const entryUserId = currentId();
   const key = sessionKey(entryUserId);
   const sameSession = () => sessionKey(currentId()) === key;
-  const [j, chartList, fresh] = await Promise.all([
+  const [j, chartList, fresh, newAlbums, topArtists] = await Promise.all([
     api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
     api("/api/toplist").catch((e) => {
       console.warn('[netease] 读取榜单列表失败：' + cleanErrorText(e));
@@ -1030,6 +1056,14 @@ export async function home() {
     }),
     api("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }).catch((e) => {
       console.warn('[netease] 读取推荐新歌失败：' + cleanErrorText(e));
+      return null;
+    }),
+    api("/api/album/new", { area: "ALL", limit: 12, offset: 0 }).catch((e) => {
+      console.warn('[netease] 读取最新专辑失败：' + cleanErrorText(e));
+      return null;
+    }),
+    api("/api/toplist/artist", { type: 1 }).catch((e) => {
+      console.warn('[netease] 读取推荐歌手失败：' + cleanErrorText(e));
       return null;
     }),
   ]);
@@ -1103,8 +1137,16 @@ export async function home() {
       .map((song) => model.track(song));
     if (newTracks.length) sections.push({ title: t("新歌速递"), style: "songs", tracks: newTracks });
     sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, entryUserId)) });
+    const albums = Array.isArray(newAlbums?.albums)
+      ? newAlbums.albums.slice(0, 12).map(model.album)
+      : [];
+    if (albums.length) sections.push({ title: t("最新专辑"), style: "shelf", albums });
+    const artists = Array.isArray(topArtists?.list?.artists)
+      ? topArtists.list.artists.slice(0, 12).map((x) => withImages(model.artist(x)))
+      : [];
+    if (artists.length) sections.push({ title: t("推荐歌手"), style: "shelf", artists });
   }
-  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("新碟上架"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
+  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("新碟上架"), page: "new-albums" }, { title: t("精品歌单"), page: "highquality:全部:0" }, { title: t("歌手榜"), page: "artists:1" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
   return { title: t("网易云音乐"), sections };
 }
 
@@ -1114,13 +1156,18 @@ function coverUrl(url, size = 512) {
 }
 
 function discoverTabs(selected = "") {
+  const isSelected = (page) => page === selected
+    || (page !== "" && selected.startsWith(page + ":"))
+    || (page === "" && (selected === "" || selected.startsWith("playlists:")));
   return [
     [t("推荐歌单"), ""],
     [t("播客"), PODCASTS_PAGE],
+    [t("精品歌单"), "highquality"],
     [t("新碟上架"), "new-albums"],
     [t("排行榜"), "charts"],
+    [t("歌手榜"), "artists"],
     [t("我的云盘"), "cloud"],
-  ].map(([title, page]) => ({ title, page, selected: page === selected }));
+  ].map(([title, page]) => ({ title, page, selected: isSelected(page) }));
 }
 
 async function chartWithTracks(playlist, limit = 3) {
@@ -1206,26 +1253,113 @@ export async function browse({ page = "" }) {
   }
   // 上游新发现页使用单数 chart；保留旧 page=charts，兼容已有导航和外部链接。
   if (page === "charts" || page === "chart") return chartsPage();
-  if (page === "new-albums") {
-    const j = await api("/api/album/new", { area: "ALL", limit: 20, offset: 0, total: true });
+  const requireArray = (value) => {
+    if (!Array.isArray(value)) fail("failed", "网易云返回了无法识别的响应，请稍后重试");
+    return value;
+  };
+  if (page === "new-albums" || page.startsWith("new-albums:")) {
+    const [, area = "ALL", rawOffset = "0"] = page.split(":");
+    const start = offsetOf(rawOffset);
+    const validArea = ALBUM_AREAS.some((a) => a.code === area) ? area : "ALL";
+    const j = await api("/api/album/new", { area: validArea, limit: NEW_ALBUM_PAGE, offset: start, total: true });
+    const rawAlbums = requireArray(j?.albums);
+    const albums = rawAlbums.map(model.album);
+    const total = Number(j?.total);
+    const more = Number.isFinite(total) && total > 0
+      ? start + rawAlbums.length < total
+      : rawAlbums.length >= NEW_ALBUM_PAGE;
+    const links = [];
+    if (start > 0) links.push({ title: t("上一页"), page: `new-albums:${validArea}:${Math.max(0, start - NEW_ALBUM_PAGE)}` });
+    if (more && rawAlbums.length > 0) links.push({ title: t("下一页"), page: `new-albums:${validArea}:${start + rawAlbums.length}` });
+    const sections = [{ style: "grid", albums }];
+    if (links.length) sections.push({ links });
+    const areaChoices = ALBUM_AREAS.map((a) => ({
+      title: t(a.title),
+      page: `new-albums:${a.code}:0`,
+      selected: a.code === validArea,
+    }));
     return {
       title: t("新碟上架"),
-      sections: [{ style: "grid", albums: (j.albums || []).map(model.album) }],
+      sections,
       tabs: discoverTabs("new-albums"),
+      filters: links.length ? [areaChoices, links] : [areaChoices],
+    };
+  }
+  if (page === "highquality" || page.startsWith("highquality:")) {
+    const [, rawCategory = "全部", rawBefore = "0"] = page.split(":");
+    const category = String(rawCategory || "").trim() || "全部";
+    const before = offsetOf(rawBefore);
+    const j = await api("/api/playlist/highquality/list", { cat: category, limit: HIGHQUALITY_PAGE, lasttime: before });
+    const rawPlaylists = requireArray(j?.playlists);
+    const playlists = rawPlaylists.map((x) => model.playlist(x, currentId()));
+    const next = Number(j?.lasttime);
+    const links = [];
+    if (j?.more && Number.isSafeInteger(next) && next > 0 && next !== before) {
+      links.push({ title: t("下一页"), page: `highquality:${category}:${next}` });
+    }
+    const sections = [{ style: "grid", playlists }];
+    if (links.length) sections.push({ links });
+    const categoryChoices = QUICK_CATEGORIES.map((name) => ({
+      title: t(name),
+      page: `highquality:${name}:0`,
+      selected: name === category,
+    }));
+    return {
+      title: t("精品歌单"),
+      sections,
+      tabs: discoverTabs("highquality"),
+      filters: links.length ? [categoryChoices, links] : [categoryChoices],
+    };
+  }
+  if (page === "artists" || page.startsWith("artists:")) {
+    const [, rawType = "1", rawOffset = "0"] = page.split(":");
+    const validType = ARTIST_AREAS.some((a) => a.code === rawType) ? rawType : "1";
+    const start = offsetOf(rawOffset);
+    const j = await api("/api/toplist/artist", { type: Number(validType) });
+    const all = requireArray(j?.list?.artists);
+    const pageItems = all.slice(start, start + ARTIST_PAGE).map((x) => withImages(model.artist(x)));
+    const links = [];
+    if (start > 0) links.push({ title: t("上一页"), page: `artists:${validType}:${Math.max(0, start - ARTIST_PAGE)}` });
+    if (start + pageItems.length < all.length) links.push({ title: t("下一页"), page: `artists:${validType}:${start + ARTIST_PAGE}` });
+    const sections = [{ style: "grid", artists: pageItems }];
+    if (links.length) sections.push({ links });
+    const areaChoices = ARTIST_AREAS.map((a) => ({
+      title: t(a.title),
+      page: `artists:${a.code}:0`,
+      selected: a.code === validType,
+    }));
+    return {
+      title: t("歌手榜"),
+      sections,
+      tabs: discoverTabs("artists"),
+      filters: links.length ? [areaChoices, links] : [areaChoices],
     };
   }
   const [prefix, category = "全部", offset = "0"] = page.split(":");
   if (page && prefix !== "playlists") fail("unsupported", "不支持这个发现页面");
   const start = offsetOf(offset);
   const j = await api("/api/playlist/list", { cat: category, order: "hot", limit: 30, offset: start, total: true });
-  const sections = [{ style: "grid", playlists: (j.playlists || []).map((x) => model.playlist(x, currentId())) }];
-  if (j.more) sections.push({ links: [{ title: t("下一页"), page: `playlists:${category}:${start + 30}` }] });
+  const rawPlaylists = requireArray(j?.playlists);
+  const sections = [{ style: "grid", playlists: rawPlaylists.map((x) => model.playlist(x, currentId())) }];
+  const links = [];
+  if (start > 0) links.push({ title: t("上一页"), page: `playlists:${category}:${Math.max(0, start - 30)}` });
+  if (j?.more) links.push({ title: t("下一页"), page: `playlists:${category}:${start + 30}` });
+  if (links.length) sections.push({ links });
+  const categoryChoices = [
+    ...BROWSE_CATEGORIES.map((title) => ({ title: t(title), page: `playlists:${title}:0`, selected: title === category })),
+    {
+      title: t("更多分类"),
+      groups: CATEGORY_GROUPS.map((g) => ({
+        title: t(g.title),
+        options: g.options.map((name) => ({ title: t(name), page: `playlists:${name}:0`, selected: name === category })),
+      })),
+    },
+  ];
   return {
     title: t("推荐歌单"),
     sections,
     tabs: discoverTabs(""),
-    filters: [[...["全部", "华语", "欧美", "日语", "韩语", "轻音乐", "古典", "电子"]
-      .map((title) => ({ title: t(title), page: `playlists:${title}:0`, selected: title === category }))]],
+    filters: links.length ? [categoryChoices, links] : [categoryChoices],
   };
 }
 
