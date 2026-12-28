@@ -133,7 +133,7 @@ test('9 个 locale 键集合一致且包含下载所需文案', () => {
   assert.equal(files.length, 9);
   const maps = files.map((name) => JSON.parse(readFileSync(path.join(dir, name), 'utf8')));
   const baseKeys = Object.keys(maps[0]).sort();
-  assert.equal(baseKeys.length, 319, '9 个 locale 应保留 PR #35 的 312 个 key 并追加 7 个下载 key');
+  assert.equal(baseKeys.length, 321, '9 个 locale 应保留 PR #35 的 312 个 key 并追加 7 个下载 key 与 2 个音频探测 key');
   for (const [index, map] of maps.entries()) {
     assert.deepEqual(Object.keys(map).sort(), baseKeys, files[index] + ' 键集合应与 ' + files[0] + ' 一致');
   }

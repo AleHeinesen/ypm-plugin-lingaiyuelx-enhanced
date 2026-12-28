@@ -6,7 +6,8 @@ import { t } from './i18n.js';
 import * as model from './models.js';
 import { lyricText } from './lyrics.js';
 import { hash33 } from './crypto.js';
-import { detectTrialUrl, normalizeQualityMode } from '../../shared/audio-probe.js';
+import { normalizeQualityMode } from '../../shared/audio-probe.js';
+import { probeQQAudio } from './audio.js';
 import { remainingMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
@@ -1057,7 +1058,27 @@ export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
   return manipulatePlaylistTracks('DelSonglist', value, trackIds);
 }
 
-async function fetchCreatedPlaylists(credential = currentCredential(), { cache = true } = {}) {
+function sortCreatedPlaylists(rows) {
+  if (!Array.isArray(rows) || rows.length <= 1) return rows;
+  const liked = [];
+  const rest = [];
+  for (const item of rows) {
+    if (Number(item?.dirid ?? item?.dirId ?? 0) === 201) liked.push(item);
+    else rest.push(item);
+  }
+  const weighted = [];
+  const unweighted = [];
+  rest.forEach((item, index) => {
+    const raw = item?.sortWeight;
+    const value = raw == null || raw === '' || typeof raw === 'boolean' ? NaN : Number(raw);
+    if (Number.isFinite(value)) weighted.push({ item, value, index });
+    else unweighted.push(item);
+  });
+  weighted.sort((a, b) => a.value - b.value || a.index - b.index);
+  return [...liked, ...weighted.map((x) => x.item), ...unweighted];
+}
+
+export async function fetchCreatedPlaylists(credential = currentCredential(), { cache = true } = {}) {
   const uin = String(credential?.uin || requireAccount().id);
   const key = sessionKey();
   const cacheKey = `${key}:${uin}`;
@@ -1066,7 +1087,7 @@ async function fetchCreatedPlaylists(credential = currentCredential(), { cache =
     if (hit && Date.now() - hit.at < CREATED_TTL) return hit.value;
   }
   const data = await cgi('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin }, { session: credential });
-  const rows = model.list(data.v_playlist || data.playlists || data.list);
+  const rows = sortCreatedPlaylists(model.list(data.v_playlist || data.playlists || data.list));
   if (sessionKey() === key) createdCache.set(cacheKey, { at: Date.now(), value: rows });
   return rows;
 }
@@ -1991,61 +2012,7 @@ async function songDetail(id, options = {}) {
   return song;
 }
 
-const QQ_PROBE_TIMEOUT_MS = 2500;
-
-function parseFlacInfo(bytes) {
-  if (bytes.length < 42) return null;
-  if (bytes[0] !== 0x66 || bytes[1] !== 0x4c || bytes[2] !== 0x61 || bytes[3] !== 0x43) return null;
-  let offset = 4;
-  while (offset + 4 <= bytes.length) {
-    const header = bytes[offset];
-    const type = header & 0x7f;
-    const last = Boolean(header & 0x80);
-    const length = (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3];
-    offset += 4;
-    if (type === 0 && length >= 34 && offset + 34 <= bytes.length) {
-      const sampleRate = (bytes[offset + 10] << 12) | (bytes[offset + 11] << 4) | (bytes[offset + 12] >> 4);
-      const channels = ((bytes[offset + 12] >> 1) & 0x07) + 1;
-      const bitsPerSample = (((bytes[offset + 12] & 0x01) << 4) | (bytes[offset + 13] >> 4)) + 1;
-      const totalSamples = (bytes[offset + 13] & 0x0f) * 0x100000000 +
-        bytes[offset + 14] * 0x1000000 + (bytes[offset + 15] << 16) + (bytes[offset + 16] << 8) + bytes[offset + 17];
-      return {
-        sampleRate,
-        channels,
-        bitsPerSample,
-        duration: sampleRate ? totalSamples / sampleRate : 0,
-      };
-    }
-    offset += length;
-    if (last) break;
-  }
-  return null;
-}
-
-async function verifyQQAudio(url, deadline) {
-  const remaining = remainingMs(deadline);
-  const timeout = remaining == null ? QQ_PROBE_TIMEOUT_MS : Math.max(300, Math.min(QQ_PROBE_TIMEOUT_MS, remaining));
-  try {
-    const response = await fetch(url, {
-      headers: { Range: 'bytes=0-2047' },
-      signal: AbortSignal.timeout(timeout),
-    });
-    if (response.status !== 200 && response.status !== 206) return { ok: false, status: response.status };
-    const type = String(response.headers.get('content-type') || '').toLowerCase();
-    if (type.includes('json') || type.includes('html')) return { ok: false, status: response.status };
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (!bytes.length) return { ok: false, status: response.status };
-    for (let i = 0; i < Math.min(bytes.length, 32); i++) {
-      const byte = bytes[i];
-      if ([0x20, 0x09, 0x0a, 0x0d].includes(byte)) continue;
-      if (byte === 0x7b || byte === 0x3c) return { ok: false, status: response.status };
-      break;
-    }
-    return { ok: true, status: response.status, info: parseFlacInfo(bytes) };
-  } catch (e) {
-    return { ok: false, error: e?.name || 'fetch' };
-  }
-}
+const QQ_PROBE_BUDGET_MS = 6000;
 
 const QQ_FORMATS = [
   { code: 'AI00', ext: '.flac', quality: 'lossless', level: 'master', bitRate: 9216000 },
@@ -2076,50 +2043,39 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
   const tail = media ? resourceId(media) : mid + mid;
   const credential = suppliedCredential?.musickey ? suppliedCredential : currentCredential();
   if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
-  let unsupportedAddress = false;
+  const failures = new Map();
+  let probeDeadline;
   for (const format of QQ_FORMATS) {
     if (!wanted.includes(format.level)) continue;
-    const isMaster = format.level === 'master';
-    const mappedPath = isMaster || format.level === 'atmos2';
+    // master/atmos2 的官方地址文件名会被服务端重映射，不按 filename 强校验。
+    const mappedPath = format.level === 'master' || format.level === 'atmos2';
+    if (probeDeadline != null && remainingMs(probeDeadline) === 0) break;
     if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
     const filename = format.code + tail + format.ext;
     const data = await cgi('music.vkey.GetVkey', 'UrlGetVkey', {
       filename: [filename], guid: guid(), songmid: [mid], songtype: [song.type || 0],
       uin: credential.uin || '0', loginflag: credential.musickey ? 1 : 0, platform: '20', ctx: 0,
-    }, { session: credential, timeoutMs: remainingMs(deadline) });
+    }, { session: credential, timeoutMs: remainingMs(probeDeadline ?? deadline) });
     const items = model.list(data.midurlinfo);
     const item = items.find((entry) => entry?.filename === filename) || items[0] || {};
     if (!item.purl || Number(item.result || 0) !== 0 || item.isTry || item.is_try || item.trial || /(?:^|\/)RS02|(?:^|[?&])(?:fromtag=preview|trial=1)/i.test(item.purl)) continue;
-    unsupportedAddress = true;
-    const bases = model.list(data.sip).filter((x) => /^https?:\/\//.test(x));
-    if (!bases.length) bases.push('https://isure.stream.qqmusic.qq.com/');
-    for (const base of bases) {
-      let url;
-      try { url = new URL(item.purl, base.replace(/^http:/, 'https:')); } catch (_) { continue; }
-      // aqqmusic 是官方返回的独立 CDN 名称，并非 qqmusic.tc.qq.com 的子域名。
-      const official = url.hostname === 'aqqmusic.tc.qq.com' || url.hostname.endsWith('.qqmusic.qq.com') || url.hostname.endsWith('.qqmusic.tc.qq.com');
-      if (url.protocol !== 'https:' || !official || url.username || url.password || (url.port && url.port !== '443')) continue;
-      if (!mappedPath && url.pathname.split('/').pop() !== filename) continue;
-      if (detectTrialUrl(url.href)) continue;
-      const probe = await verifyQQAudio(url.href, deadline);
-      if (!probe.ok) {
-        console.warn('[qq] 跳过不可用音质 ' + format.level + '：' + (probe.status || probe.error || '不可访问'));
-        if (probe.status === 404 || probe.status === 410) break;
-        continue;
+    // 所有档位与 CDN 共用同一探测窗口，并受调用方 deadline 约束。
+    if (probeDeadline == null) {
+      probeDeadline = Math.min(Number.isFinite(deadline) ? deadline : Infinity, Date.now() + QQ_PROBE_BUDGET_MS);
+    }
+    const expected = Number(song.interval) || 0;
+    const validate = mappedPath ? ({ info }) => {
+      if (!info) return '无法识别的音频';
+      if (expected > 10 && Math.abs(info.duration - expected) > Math.max(3, expected * 0.03)) {
+        console.warn('[qq] 跳过时长不符的 ' + format.level + ' 音频：' + Number(info.duration || 0).toFixed(1) + 's / 期望 ' + expected + 's');
+        return 'duration';
       }
-      if (mappedPath) {
-        const expected = Number(song.interval) || 0;
-        if (!probe.info) {
-          console.warn('[qq] 跳过无法识别的 ' + format.level + ' 音频：' + url.pathname);
-          continue;
-        }
-        if (expected > 10 && Math.abs(probe.info.duration - expected) > Math.max(3, expected * 0.03)) {
-          console.warn('[qq] 跳过时长不符的 ' + format.level + ' 音频：' + probe.info.duration.toFixed(1) + 's / 期望 ' + expected + 's');
-          continue;
-        }
-      }
+      return '';
+    } : null;
+    const url = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures, { mappedPath, validate });
+    if (url) {
       return {
-        url: url.href,
+        url,
         type: format.ext.slice(1),
         quality: format.quality,
         bitRate: format.bitRate,
@@ -2127,7 +2083,33 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
       };
     }
   }
-  if (unsupportedAddress) fail('failed', 'QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试');
+  if (remainingMs(probeDeadline) === 0 && !failures.has('timeout')) failures.set('timeout', null);
+  if (failures.has('timeout')) {
+    throw Object.assign(new Error(t('QQ音乐音频验证超时，请稍后重试')), {
+      code: 'failed', retryable: true, qqProbeTimeout: true, qqProbeFailure: true,
+    });
+  }
+  if (failures.has('network')) {
+    throw Object.assign(new Error(t('无法连接QQ音乐，请检查网络或稍后重试')), {
+      code: 'failed', retryable: true, qqProbeFailure: true,
+    });
+  }
+  if (failures.has('http')) {
+    const status = failures.get('http');
+    throw Object.assign(new Error(t('QQ音乐服务暂时不可用（HTTP {status}），请稍后重试', { status })), {
+      code: 'failed', retryable: status === 429 || status >= 500, status, qqProbeFailure: true,
+    });
+  }
+  if (failures.has('content')) {
+    throw Object.assign(new Error(t('QQ音乐返回的音频格式异常，请稍后重试')), {
+      code: 'failed', retryable: false, qqProbeFailure: true,
+    });
+  }
+  if (failures.has('address')) {
+    throw Object.assign(new Error(t('QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试')), {
+      code: 'failed', retryable: false, qqProbeFailure: true,
+    });
+  }
   fail('unavailable', credential.musickey ? '此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲' : '此歌曲需要登录或相应会员权限，请先扫码登录QQ音乐');
 }
 
