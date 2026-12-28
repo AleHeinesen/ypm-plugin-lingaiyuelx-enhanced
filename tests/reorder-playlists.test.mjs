@@ -4,7 +4,7 @@ import test from 'node:test';
 import * as accounts from '../shared/accounts.js';
 import { credSet } from '../shared/credential-store.js';
 import { playlist as qqPlaylistModel } from '../providers/qq/models.js';
-import { reorderPlaylists as qqReorderPlaylists } from '../providers/qq/api.js';
+import { playlists as qqPlaylists, reorderPlaylists as qqReorderPlaylists } from '../providers/qq/api.js';
 
 const storage = new Map();
 const files = new Map();
@@ -114,4 +114,28 @@ test('QQ reorderPlaylists rejects collected playlists without sending write RPC'
     (err) => err?.code === 'unsupported',
   );
   assert.equal(calls.length, 0);
+});
+
+test('QQ playlists() sorts created playlists by sortWeight ascending with liked list first', async () => {
+  reset();
+  handler = async (call) => {
+    if (call.module === 'music.musicasset.PlaylistBaseRead' && call.method === 'GetPlaylistByUin') {
+      return {
+        code: 0,
+        req_0: {
+          code: 0,
+          data: {
+            v_playlist: [
+              { dirid: 1, tid: 1001, dirName: 'Second', sortWeight: 20002 },
+              { dirid: 2, tid: 1002, dirName: 'First', sortWeight: 20001 },
+              { dirid: 201, tid: 999, dirName: '我喜欢', sortWeight: 0 },
+            ],
+          },
+        },
+      };
+    }
+    return { code: 0, req_0: { code: 0, data: {} } };
+  };
+  const list = await qqPlaylists();
+  assert.deepEqual(list.map((p) => p.name), ['First', 'Second']);
 });

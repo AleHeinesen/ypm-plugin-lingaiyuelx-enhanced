@@ -1167,6 +1167,24 @@ export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
   return manipulatePlaylistTracks('DelSonglist', value, trackIds);
 }
 
+function sortCreatedPlaylists(rows) {
+  if (!Array.isArray(rows) || rows.length <= 1) return Array.isArray(rows) ? rows : [];
+  return rows
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => {
+      const da = Number(a.item?.dirid ?? a.item?.dirId ?? 0) === 201 ? 0 : 1;
+      const db = Number(b.item?.dirid ?? b.item?.dirId ?? 0) === 201 ? 0 : 1;
+      if (da !== db) return da - db;
+      const wa = a.item && a.item.sortWeight !== undefined && a.item.sortWeight !== null ? Number(a.item.sortWeight) : NaN;
+      const wb = b.item && b.item.sortWeight !== undefined && b.item.sortWeight !== null ? Number(b.item.sortWeight) : NaN;
+      const aValid = Number.isFinite(wa);
+      const bValid = Number.isFinite(wb);
+      if (aValid && bValid && wa !== wb) return wa - wb;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.item);
+}
+
 async function fetchCreatedPlaylists(credential = currentCredential(), { cache = true } = {}) {
   const uin = String(credential?.uin || requireAccount().id);
   const key = sessionKey();
@@ -1176,7 +1194,7 @@ async function fetchCreatedPlaylists(credential = currentCredential(), { cache =
     if (hit && Date.now() - hit.at < CREATED_TTL) return hit.value;
   }
   const data = await cgi('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin }, { session: credential });
-  const rows = model.list(data.v_playlist || data.playlists || data.list);
+  const rows = sortCreatedPlaylists(model.list(data.v_playlist || data.playlists || data.list));
   if (sessionKey() === key) createdCache.set(cacheKey, { at: Date.now(), value: rows });
   return rows;
 }
