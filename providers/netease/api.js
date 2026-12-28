@@ -574,7 +574,7 @@ export async function profile() {
   };
 }
 
-export async function search({ query = "", kind = "tracks", offset = 0, deadline }) {
+export async function search({ query = "", kind = "tracks", offset = 0, deadline, signal }) {
   if (!query.trim()) return { [kind]: [], more: false };
   const types = { tracks: 1, albums: 10, artists: 100, playlists: 1000 };
   const names = { tracks: "songs", albums: "albums", artists: "artists", playlists: "playlists" };
@@ -582,7 +582,7 @@ export async function search({ query = "", kind = "tracks", offset = 0, deadline
   const mappers = { tracks: model.track, albums: model.album, artists: model.artist, playlists: (x) => model.playlist(x, currentId()) };
   if (!types[kind]) fail("unsupported", "不支持这种搜索类型");
   const start = offsetOf(offset);
-  const j = await api("/api/cloudsearch/pc", { s: query.trim(), type: types[kind], limit: PAGE, offset: start, total: true }, { timeoutMs: remainingMs(deadline) });
+  const j = await api("/api/cloudsearch/pc", { s: query.trim(), type: types[kind], limit: PAGE, offset: start, total: true }, { timeoutMs: remainingMs(deadline), signal });
   const r = j.result || {};
   const items = r[names[kind]] || [];
   // 不把 Array.map 的序号误传成 track 的 privilege 参数。
@@ -665,12 +665,12 @@ async function playlistDetails(ids, map = model.playlistTrack) {
   return { tracks, incomplete };
 }
 
-export async function album({ id: value }) {
+export async function album({ id: value, signal }) {
   const albumId = id(value);
   const key = sessionKey(currentId());
-  const catalog = api(`/api/v1/album/${albumId}`);
+  const catalog = api(`/api/v1/album/${albumId}`, {}, { signal });
   // 收藏状态是账号数据，不在曲库详情中。旁路读取失败不能挡住曲目加载。
-  const status = hasSession()
+  const status = !signal && hasSession()
     ? api("/api/album/detail/dynamic", { id: albumId }, { timeoutMs: 2500, persist: false }).catch(() => null)
     : null;
   const [j, dynamic] = await Promise.all([catalog, status]);
@@ -1618,16 +1618,18 @@ function neLevelRank(level) {
   return 4;
 }
 
-export async function qualities({ id: value, allowFallback = false } = {}) {
+export async function qualities({ id: value, signal, matching = false, allowFallback = false } = {}) {
   if (isPodcastTrack(value)) return [{ id: "standard", format: "mp3", available: true }];
   const songId = id(value);
-  const [detail, info] = await Promise.all([
-    api("/api/song/music/detail/get", { songId }, { timeoutMs: 6000 }).catch(() => null),
-    api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: 6000 }).catch(() => null),
+  const [detailRes, infoRes] = await Promise.allSettled([
+    api("/api/song/music/detail/get", { songId }, { timeoutMs: 6000, signal }),
+    api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: 6000, signal }),
   ]);
-  const data = detail?.data || null;
+  const data = detailRes.value?.data || null;
+  const info = infoRes.value;
   const priv = info?.privileges?.[0] || info?.songs?.[0]?.privilege || null;
   if (!data && !priv) {
+    if (matching) throw detailRes.reason || infoRes.reason || new Error("missing quality data");
     return NE_QUALITY_SPECS.map((s) => ({ id: s.id, bitRate: s.rate, format: s.format, available: true }));
   }
   const st = Number(priv?.st ?? 0);
@@ -1639,6 +1641,9 @@ export async function qualities({ id: value, allowFallback = false } = {}) {
   }
   const hasDetail = Boolean(data && NE_QUALITY_SPECS.some((s) => Number(data?.[s.key]?.size) > 0 || Number(data?.[s.key]?.br) > 0));
   const maxRank = priv && priv.maxBrLevel ? neLevelRank(priv.maxBrLevel) : null;
+  if (matching && !hasDetail && maxRank === null && !priv?.plLevel) {
+    throw detailRes.reason || infoRes.reason || new Error("missing quality data");
+  }
   const out = [];
   for (const spec of NE_QUALITY_SPECS) {
     const file = data?.[spec.key];

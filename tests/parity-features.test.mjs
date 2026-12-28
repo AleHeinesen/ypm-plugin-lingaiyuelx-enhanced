@@ -306,3 +306,58 @@ test('signIn() supports interactive platform group switching from NetEase to QQ 
     delete globalThis.host.signInWait;
   }
 });
+
+test('catalog and official matching share the host decision, preserving the subprovider and track fields', async () => {
+  credSet('p:netease:cookies', { MUSIC_U: 'tok' });
+  credSet('p:netease:account', { id: '42' });
+  const calls = [];
+  globalThis.host.matchTracks = (target, tracks) => {
+    calls.push(target);
+    return tracks.map(({ id }) => ({ id, score: 91, confident: false, write: false }));
+  };
+  try {
+    fetchHandler = async () => ({ code: 200, result: { songCount: 60, songs: [{
+      id: 123, name: 'Rain (Live)', ar: [{ name: 'Nova' }], dt: 180000, no: 3, cd: '02', alia: ['雨'],
+    }] } });
+    await assert.rejects(mod.addToPlaylist({ id: 'netease:7', externalTracks: [
+      { name: 'Rain', artists: ['Nova'], duration: 180000 },
+    ] }), { code: 'unavailable' });
+    assert.equal(calls.length, 2);
+    const res = await mod.search({ provider: 'netease', query: 'Rain', matching: true });
+    assert.equal(res.nextOffset, 1);
+    const t = res.tracks[0];
+    assert.deepEqual([t.id, t.name, t.disc, t.trackNo, t.aliases], ['netease:123', 'Rain (Live)', 2, 3, ['雨']]);
+    const { rankOfficialCandidates } = await import('../shared/official-match.js');
+    assert.deepEqual(rankOfficialCandidates({ title: 'Rain (Live)', artist: 'Nova', duration: 180 }, [t]), []);
+    assert.equal(calls.at(-1).duration, 180000);
+    await assert.rejects(mod.search({ provider: 'qq', query: 'Rain', matching: true, deadline: Date.now() - 1 }));
+    for (const map of [qqModels.track, qqModels.playlistTrack]) {
+      const q = map({ mid: 'abc', title: 'Rain', interval: 5, index_album: 3, index_cd: 2, isrc: 'USABC2201234' });
+      assert.deepEqual([q.duration, q.trackNo, q.disc, q.isrc], [5000, 3, 2, 'USABC2201234']);
+    }
+  } finally {
+    delete globalThis.host.matchTracks;
+  }
+});
+
+test('matching does not infer QQ tiers from an empty file object', async () => {
+  fetchHandler = async () => ({ code: 0, req_0: { code: 0, data: {
+    track_info: { mid: 'OnlyMetadata', file: {}, interval: 180 },
+  } } });
+  await assert.rejects(mod.qualities({ id: 'qq:OnlyMetadata', matching: true }));
+});
+
+test('matching rejects missing NetEase tiers and propagates cancellation to both calls', async () => {
+  const signals = [];
+  const controller = new AbortController();
+  fetchHandler = async (_, options) => {
+    signals.push(options.signal);
+    return { code: 200, data: {}, privileges: [{}] };
+  };
+  await assert.rejects(mod.qualities({ id: 'netease:77', matching: true, signal: controller.signal }));
+  assert.equal(signals.length, 2);
+  controller.abort();
+  assert.ok(signals.every(s => s.aborted));
+  fetchHandler = async () => { throw new Error('offline'); };
+  await assert.rejects(mod.qualities({ id: 'netease:77', matching: true }));
+});

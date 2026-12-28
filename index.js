@@ -534,12 +534,35 @@ export function clearSessions() {
 }
 
 /** 单个音源的音乐库/搜索入口；id 全部加命名空间 */
-export async function search({ query = '', kind = 'tracks', offset = 0, provider = '' }) {
+export async function search({ query = '', kind = 'tracks', offset = 0, provider = '', matching = false, deadline, signal }) {
   enterCallBudget();
   // 当前账号所属音源排第一，它的结果会出现在最前面
   const names = provider ? [provider] : await searchSources();
   const showPlatform = readSearchMode() === 'alternate';
   const start = Math.max(0, Number(offset) || 0);
+  // Matching consumes whole native pages. The combined cursor counts pages,
+  // so each provider advances by its own width without UI quota truncation.
+  if (matching) {
+    if (remainingMs(deadline) === 0) throw new Error('deadline exceeded');
+    const tag = { tracks: tagTrack, albums: tagAlbum }[kind];
+    if (!tag || !names.length) throw new Error('unsupported search');
+    const results = await Promise.allSettled(names.map(async name => {
+      const width = name === 'qq' ? 30 : 50;
+      const offset = names.length === 1 ? start : start * width;
+      const result = await registry[name].search({ query, kind, offset, deadline, signal });
+      const rows = (result[kind] || []).map(item => tag(name, item));
+      const next = name === 'qq' ? offset + width : offset + rows.length;
+      return { rows, next, more: result.more && rows.length > 0 };
+    }));
+    const pages = results.filter(r => r.status === 'fulfilled').map(r => r.value);
+    if (!pages.length) throw results[0].reason;
+    const rows = [];
+    for (let i = 0; pages.some(p => i < p.rows.length); i++) {
+      for (const p of pages) if (p.rows[i]) rows.push(p.rows[i]);
+    }
+    return { [kind]: rows, more: pages.some(p => p.more), nextOffset: names.length === 1 ? pages[0].next : start + 1,
+      partial: pages.length !== results.length };
+  }
   // 每个音源分一半配额：合并后总数稳定在 MERGE_LIMIT 以内。
   // 不这么做的话两个音源各返回 40 条、合并 80 条，宿主翻十几页就是上千条 DOM，
   // 内存涨上去客户端会闪退；而事后截断又会让 offset 推进失真。
@@ -715,10 +738,10 @@ export async function browse({ page = '' }) {
   throw first || Object.assign(new Error(t('没有可用的音源')), { code: 'setup' });
 }
 
-export async function album({ id }) {
+export async function album({ id, signal, deadline }) {
   enterCallBudget();
   const { provider, api, id: raw } = target(id);
-  const result = await api.album({ id: raw });
+  const result = await api.album({ id: raw, signal, deadline });
   return { album: tagAlbum(provider, result.album), tracks: (result.tracks || []).map((x) => tagTrack(provider, x)) };
 }
 
@@ -889,17 +912,25 @@ function rawPlaylistTrackIds(provider, trackIds) {
   });
 }
 
-function normExternalText(s) {
-  return String(s || '')
-    .normalize('NFKC')
-    .toLowerCase()
-    .replace(/[\s\-_.,'"`~!?@#$%^&*()（）\[\]【】《》<>:：;；/\\|、，。！？·+]/g, '');
-}
-
-function stripExternalQualifiers(s) {
-  return String(s || '')
-    .replace(/\s*[\(\[（【][^)\]）】]*(?:feat\.?|ft\.?|remaster|version|ver\.?|live|伴奏|纯音乐|inst\.?)[^)\]）】]*[\)\]）】]/gi, '')
-    .trim();
+// Older hosts have no matcher. Preserve version text and require full credits
+// and known timing. A moved phrase also needs the same album.
+function legacyCatalogMatch(target, tracks) {
+  const norm = value => String(value || '').normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  const credits = list => (list || []).map(a => norm(a?.name || a)).filter(Boolean).sort().join('\n');
+  const title = norm(target.name);
+  const words = title.split(' ');
+  const artists = credits(target.artists);
+  if (!artists || !(target.duration > 0)) return '';
+  let moved = '';
+  for (const t of tracks) {
+    if (credits(t.artists) !== artists || !(t.duration > 0) || Math.abs(t.duration - target.duration) > 2000) continue;
+    const other = norm(t.name);
+    if (other === title) return String(t.id);
+    if (words.length < 3 || !target.album || norm(t.album?.name) !== norm(target.album) ||
+        /[()【】\[\]]|\b(live|remix|cover|instrumental)\b/i.test(title)) continue;
+    if (words.some((_, i) => words.slice(i).concat(words.slice(0, i)).join(' ') === other)) moved = String(t.id);
+  }
+  return moved;
 }
 
 async function matchExternalTrackInProvider(provider, api, ext) {
@@ -912,56 +943,20 @@ async function matchExternalTrackInProvider(provider, api, ext) {
   const title = String(ext.name || '').trim();
   if (!title || typeof api.search !== 'function') return '';
   const artists = (Array.isArray(ext.artists) ? ext.artists : []).map((a) => String(a || '').trim()).filter(Boolean);
-  const durMs = Number(ext.duration) || 0;
-  const queries = [];
-  if (artists[0]) queries.push(`${title} ${artists[0]}`);
-  queries.push(title);
-  const targetTitle = normExternalText(title);
-  const targetCore = normExternalText(stripExternalQualifiers(title));
-  const targetArtists = artists.map(normExternalText).filter(Boolean);
-  const targetAlbum = normExternalText(ext.album);
-  const seen = new Set();
-  let bestId = '';
-  let bestScore = -1;
-
-  for (const q of queries) {
-    if (!q || seen.has(q)) continue;
-    seen.add(q);
-    let res;
-    try { res = await api.search({ query: q, kind: 'tracks', offset: 0 }); } catch (_) { continue; }
-    for (const cand of res?.tracks || []) {
-      if (!cand?.id) continue;
-      const candTitle = normExternalText(cand.name);
-      const candCore = normExternalText(stripExternalQualifiers(cand.name));
-      if (!candTitle) continue;
-      const titleExact = candTitle === targetTitle || (targetCore && candCore === targetCore);
-      const titleContains = candTitle.includes(targetTitle) || targetTitle.includes(candTitle);
-      if (!titleExact && !titleContains) continue;
-      const candArtists = (cand.artists || []).map((a) => normExternalText(a.name)).filter(Boolean);
-      const artistHit = targetArtists.some((ta) => candArtists.some((ca) => ca === ta || ca.includes(ta) || ta.includes(ca)));
-      const candAlbum = normExternalText(cand.album?.name);
-      const albumHit = Boolean(targetAlbum && candAlbum && (candAlbum === targetAlbum || candAlbum.includes(targetAlbum) || targetAlbum.includes(candAlbum)));
-      const candDur = Number(cand.duration) || 0;
-      const diffMs = durMs > 0 && candDur > 0 ? Math.abs(candDur - durMs) : -1;
-      const maxDiff = Math.max(4000, durMs * 0.03);
-      if (!artistHit && !albumHit) {
-        if (!titleExact || diffMs < 0 || diffMs > 4000) continue;
-      } else if (diffMs > maxDiff && !(titleExact && artistHit && diffMs <= 8000)) {
-        continue;
-      }
-      let score = titleExact ? 100 : 40;
-      if (artistHit) score += 80;
-      if (albumHit) score += 30;
-      if (diffMs >= 0) score += Math.max(0, 20 - Math.round(diffMs / 250));
-      if (!cand.unavailable) score += 5;
-      if (score > bestScore) {
-        bestScore = score;
-        bestId = String(cand.id);
-      }
+  const pool = [];
+  const queries = artists[0] ? [title + ' ' + artists[0], title] : [title];
+  for (const query of queries) {
+    const result = await api.search({ query, kind: 'tracks', offset: 0 });
+    for (const t of result?.tracks || []) {
+      if (t?.id) pool.push(t);
     }
-    if (bestScore >= 180) break;
+    if (!pool.length) continue;
+    const id = typeof host.matchTracks === 'function'
+      ? host.matchTracks(ext, pool).find(row => row.write === true)?.id
+      : legacyCatalogMatch(ext, pool);
+    if (id && pool.some(t => String(t.id) === String(id))) return String(id);
   }
-  return bestId;
+  return '';
 }
 
 export async function addToPlaylist({ id: value, trackIds = [], externalTracks = [] } = {}) {
@@ -1084,11 +1079,12 @@ export async function lyrics({ id }) {
   return api.lyrics({ id: raw });
 }
 
-export async function qualities({ id: value } = {}) {
+export async function qualities({ id: value, matching, signal, deadline } = {}) {
   enterCallBudget();
   const { api, id } = target(value);
   const allowFallback = enabled() && luoxue.listScripts().length > 0;
   if (typeof api.qualities !== 'function') {
+    if (matching) throw new Error('missing quality data');
     return [
       { id: 'standard', bitRate: 128000, format: 'mp3', available: true },
       { id: 'high', bitRate: 320000, format: 'mp3', available: true },
@@ -1096,7 +1092,7 @@ export async function qualities({ id: value } = {}) {
       { id: 'hires', bitRate: 2304000, format: 'flac', available: true },
     ];
   }
-  return api.qualities({ id, allowFallback });
+  return api.qualities({ id, allowFallback, matching, signal, deadline });
 }
 
 export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
@@ -1224,7 +1220,7 @@ function officialAccountSkipError(item) {
 }
 
 function officialMatchKey(provider, target, id) {
-  return provider + '>' + target + ':' + id;
+  return 'match3:' + provider + '>' + target + ':' + id;
 }
 
 function queryArtist(value) {

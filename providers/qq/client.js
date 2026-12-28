@@ -91,7 +91,7 @@ export async function cgi(module, method, param = {}, options = {}) {
     response = await fetch(`https://u.y.qq.com/cgi-bin/musics.fcg?_=${Date.now()}&sign=${sign(text)}`, {
       method: 'POST', body: text,
       headers: { 'Content-Type': 'application/json;charset=utf-8', Referer: 'https://y.qq.com/', Origin: 'https://y.qq.com', 'User-Agent': options.platform === 'android' ? 'QQMusic 20090008(android 14)' : BROWSER_UA, ...(cookie ? { Cookie: cookie } : {}) },
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
     if (e?.name === 'TimeoutError') fail('failed', 'QQ音乐取址超时，请稍后重试', true);
