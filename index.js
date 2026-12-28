@@ -1,6 +1,7 @@
 // 多音源播放器插件：网易云 + QQ 音乐共用一个入口，id 用「provider:原始id」区分。
 // 宿主只把 id 原样回传，所以命名空间是唯一能区分来源的办法。
-import { markDiagnostic } from './shared/diag-log.js';
+import { clearLegacyCaches, migrateLegacyCaches } from './shared/legacy-cache.js';
+import { markDiagnostic, clearDiagnosticBuffer } from './shared/diag-log.js';
 import { cleanErrorText } from './shared/error-text.js';
 import * as netease from './providers/netease/api.js';
 import * as qq from './providers/qq/api.js';
@@ -24,6 +25,7 @@ import { buildTerminalLogCommand } from './shared/terminal-command.js';
 import './shared/console-launcher.js';
 
 const registry = { netease, qq };
+if (typeof host !== 'undefined') migrateLegacyCaches(host);
 luoxue.kickAutoMaintenance();
 const LABEL = { netease: '网易云音乐', qq: 'QQ 音乐' };
 const PLATFORM_TAG = { netease: '网易云音乐', qq: 'QQ音乐' };
@@ -1656,13 +1658,16 @@ function recentStreamResult(key) {
 }
 
 export async function clearCache() {
+  luoxue.cancelAutoMaintenance();
+  clearDiagnosticBuffer();
   recentStreamResults.clear();
   luoxue.clearRuntimeRouteCache();
   clearNoticeCache();
   if (typeof netease.clearLikedCache === 'function') netease.clearLikedCache();
   if (typeof host !== 'undefined' && host && host.cache && typeof host.cache.clear === 'function') {
-    try { host.cache.clear(); } catch (_) { /* 忽略 */ }
+    host.cache.clear();
   }
+  if (typeof host !== 'undefined') clearLegacyCaches(host);
   return { cleared: true };
 }
 

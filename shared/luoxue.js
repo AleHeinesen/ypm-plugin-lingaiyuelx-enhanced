@@ -411,6 +411,14 @@ const AUTO_SAMPLES = {
   },
 };
 let autoRunning = false;
+let maintenanceGeneration = 0;
+
+// Invalidate work already in flight and any scheduled continuation. A later
+// normal use can start maintenance again with an empty cache.
+export function cancelAutoMaintenance() {
+  maintenanceGeneration++;
+  autoLoadFailed.clear();
+}
 let resolveActiveUntil = 0;
 const autoLoadFailed = new Set();
 let currentOrder = [];
@@ -1627,7 +1635,7 @@ export async function importFromUrl(name, url, meta = {}) {
   }
 
   const info = await importScript(key, text, { ...meta, origin: target });
-  console.warn('[luoxue] 从网络导入「' + key + '」: ' + target);
+  console.warn('[luoxue] 从网络导入「' + key + '」: ' + cleanErrorText(target));
   return { ...info, from: target };
 }
 
@@ -2954,7 +2962,7 @@ function nextRefreshItem(state) {
   return null;
 }
 
-async function refreshScriptOrigin(item) {
+async function refreshScriptOrigin(item, current) {
   const response = await fetch(unwrapMaskedUrl(item.origin), {
     headers: { 'User-Agent': PROBE_UA },
     signal: AbortSignal.timeout(cappedTimeoutMs(15000)),
@@ -2963,7 +2971,7 @@ async function refreshScriptOrigin(item) {
   const text = await response.text();
   if (!text || !text.trim() || text.length > 4 * 1024 * 1024) throw new Error('脚本内容异常');
   if (!/globalThis\.lx|EVENT_NAMES/.test(text)) throw new Error('返回内容不像洛雪脚本');
-  if (fingerprint(text) === fingerprint(item.source)) return false;
+  if (!current() || fingerprint(text) === fingerprint(item.source)) return false;
   const saved = readSavedState();
   const target = saved.scripts.find((entry) => scriptNameOf(entry) === scriptNameOf(item));
   if (!target) return false;
@@ -3021,7 +3029,7 @@ function pickAutoCheckJob(entries) {
   return null;
 }
 
-async function runAutoCheckJob({ entry, platform, quality }) {
+async function runAutoCheckJob({ entry, platform, quality }, current) {
   const startedAt = Date.now();
   const sample = AUTO_SAMPLES[platform];
   const pickedType = pickQuality(entry.qualities && entry.qualities[platform], quality);
@@ -3050,6 +3058,7 @@ async function runAutoCheckJob({ entry, platform, quality }) {
       })),
       TIMEOUT,
     );
+    if (!current()) return;
     const url = unwrapMaskedUrl(rawUrl);
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
       cell = failCell('unverified', '未返回播放地址');
@@ -3101,6 +3110,7 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     const message = cleanErrorText(e);
     cell = failCell(/超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
   }
+  if (!current()) return;
   cell.elapsedMs = Date.now() - startedAt;
   cell.checkedAt = Date.now();
   cell.testSong = sample.title;
@@ -3265,7 +3275,7 @@ async function fetchTextPlayer(url, timeoutMs = 12000) {
   return await response.text();
 }
 
-async function fetchRepoTargetPlayer(spec, kind, branch, name) {
+async function fetchRepoTargetPlayer(spec, kind, branch, name, current) {
   const urls = [
     `https://gcore.jsdelivr.net/gh/${spec.slug}@${branch}/${name}`,
     `https://raw.githubusercontent.com/${spec.slug}/${branch}/${name}`,
@@ -3275,6 +3285,7 @@ async function fetchRepoTargetPlayer(spec, kind, branch, name) {
   ];
   const errors = [];
   for (const url of urls) {
+    if (!current()) break;
     try {
       const text = await fetchTextPlayer(url);
       if (!text || !text.trim()) { errors.push('内容为空'); continue; }
@@ -3292,9 +3303,10 @@ async function fetchRepoTargetPlayer(spec, kind, branch, name) {
   throw new Error((kind === 'readme' ? '订阅仓库说明获取失败：' : '订阅仓库每日检测结果获取失败：') + errors.join('；'));
 }
 
-async function fetchScriptPlayer(candidate) {
+async function fetchScriptPlayer(candidate, current) {
   const errors = [];
   for (const url of candidate.urls || []) {
+    if (!current()) break;
     try {
       const text = await fetchTextPlayer(url, 15000);
       if (text.length < 80) { errors.push('内容过短'); continue; }
@@ -3313,7 +3325,7 @@ function savedValidScripts() {
   return readSavedState().scripts.filter((item) => item && scriptNameOf(item) && typeof item.source === 'string');
 }
 
-async function bootstrapStep(state) {
+async function bootstrapStep(state, isCurrent) {
   if (!state.bootstrap || typeof state.bootstrap !== 'object') {
     if (savedValidScripts().length) return false;
     if (state.bootstrapRetryAt && Date.now() < state.bootstrapRetryAt) return false;
@@ -3326,7 +3338,8 @@ async function bootstrapStep(state) {
     const candidate = bs.queue.shift();
     writeAutoState(state);
     try {
-      const got = await fetchScriptPlayer(candidate);
+      const got = await fetchScriptPlayer(candidate, isCurrent);
+      if (!isCurrent()) return false;
       const head = got.text.slice(0, 12000);
       const infoName = String((head.match(/@name[ \t]+([^\r\n*]+)/) || [])[1] || '').trim();
       const name = infoName || candidate.name;
@@ -3341,6 +3354,7 @@ async function bootstrapStep(state) {
       state.syncAttemptAt[name] = Date.now();
       writeAutoState(state);
     } catch (e) {
+      if (!isCurrent()) return false;
       console.warn('[luoxue][auto] 下载订阅音源「' + candidate.name + '」失败: ' + cleanErrorText(e));
     }
     return true;
@@ -3362,12 +3376,14 @@ async function bootstrapStep(state) {
       candidates = [{ name: spec.label || fileName.replace(/\.js$/i, ''), dir: fileName.replace(/\.js$/i, ''), urls: directScriptUrls(spec, fileName) }];
       status = { sources: { [fileName]: { available: true, label: '仓库主脚本' } } };
     } else {
-      const markdown = await fetchRepoTargetPlayer(spec, 'readme', spec.branch, 'README.md');
+      const markdown = await fetchRepoTargetPlayer(spec, 'readme', spec.branch, 'README.md', isCurrent);
+      if (!isCurrent()) return false;
       candidates = parseRepoReadme(markdown);
       status = spec.detection === 'health-state'
-        ? parsePdoneHealthState(await fetchRepoTargetPlayer(spec, 'health', spec.healthBranch || 'health-status', 'health-state.json'))
+        ? parsePdoneHealthState(await fetchRepoTargetPlayer(spec, 'health', spec.healthBranch || 'health-status', 'health-state.json', isCurrent))
         : parseLiuyunssStatus(markdown);
     }
+    if (!isCurrent()) return false;
     const existingNorms = new Set(savedValidScripts().map((item) => normalizeScriptName(scriptNameOf(item))));
     let added = 0;
     for (const candidate of candidates) {
@@ -3381,23 +3397,26 @@ async function bootstrapStep(state) {
     }
     console.warn('[luoxue][auto] 订阅仓库「' + spec.id + '」发现 ' + added + ' 个可用音源');
   } catch (e) {
+    if (!isCurrent()) return false;
     console.warn('[luoxue][auto] 读取订阅仓库「' + spec.id + '」失败: ' + cleanErrorText(e));
   }
   writeAutoState(state);
   return true;
 }
 
-async function autoMaintenanceStep() {
+async function autoMaintenanceStep(current) {
   const state = readAutoState();
   if (!state) return false;
-  if (await bootstrapStep(state)) return true;
+  if (await bootstrapStep(state, current)) return true;
+  if (!current()) return false;
   const refreshItem = nextRefreshItem(state);
   if (refreshItem) {
     state.syncAttemptAt[refreshItem.name] = Date.now();
     writeAutoState(state);
     try {
-      await refreshScriptOrigin(refreshItem);
+      await refreshScriptOrigin(refreshItem, current);
     } catch (e) {
+      if (!current()) return false;
       console.warn('[luoxue][auto] 拉取「' + refreshItem.name + '」失败: ' + cleanErrorText(e));
     }
     return true;
@@ -3411,6 +3430,7 @@ async function autoMaintenanceStep() {
       const name = scriptNameOf(item);
       if (!name || loaded.has(name) || autoLoadFailed.has(name)) continue;
       const entry = await ensureScriptEntry(name);
+      if (!current()) return false;
       if (!entry) {
         autoLoadFailed.add(name);
         continue;
@@ -3418,42 +3438,45 @@ async function autoMaintenanceStep() {
       job = pickAutoCheckJob(usableEntries());
       if (job) break;
       await sleepMs(0);
+      if (!current()) return false;
     }
   }
   if (!job) return false;
-  await runAutoCheckJob(job);
+  await runAutoCheckJob(job, current);
   return true;
 }
 
-async function autoMaintenanceLoop() {
+async function autoMaintenanceLoop(current) {
   const sliceStart = Date.now();
   const savedAmbient = pushAmbientDeadline(AUTO_SLICE_MS + TIMEOUT + PREFLIGHT_TIMEOUT + 2000);
   let progressed = false;
   let paused = false;
   try {
-    while (Date.now() - sliceStart < AUTO_SLICE_MS) {
+    while (current() && Date.now() - sliceStart < AUTO_SLICE_MS) {
       if (Date.now() < resolveActiveUntil) {
         paused = true;
         await sleepMs(250);
         continue;
       }
-      const did = await autoMaintenanceStep();
-      if (!did) break;
+      const did = await autoMaintenanceStep(current);
+      if (!current() || !did) break;
       progressed = true;
       await sleepMs(AUTO_GAP_MS);
     }
   } finally {
     popAmbientDeadline(savedAmbient);
   }
-  if (progressed || paused) setTimeout(() => kickAutoMaintenance(), 4000);
+  if (current() && (progressed || paused)) setTimeout(() => { if (current()) kickAutoMaintenance(); }, 4000);
 }
 
 /** 播放器侧自动维护（拉取已有音源最新版 + 分片检查建路由表）：火并忘，分片让出，不依赖控制台进程 */
 export function kickAutoMaintenance() {
   if (isConsoleRuntime() || autoRunning || !filesApi()) return;
   autoRunning = true;
-  autoMaintenanceLoop()
-    .catch((e) => { try { console.warn('[luoxue][auto] 自动维护异常: ' + cleanErrorText(e)); } catch (_) { /* 忽略 */ } })
+  const generation = maintenanceGeneration;
+  const current = () => generation === maintenanceGeneration;
+  autoMaintenanceLoop(current)
+    .catch((e) => { if (!current()) return; try { console.warn('[luoxue][auto] 自动维护异常: ' + cleanErrorText(e)); } catch (_) { /* 忽略 */ } })
     .finally(() => { autoRunning = false; });
 }
 

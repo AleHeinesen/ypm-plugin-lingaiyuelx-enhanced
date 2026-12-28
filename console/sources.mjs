@@ -1379,8 +1379,6 @@ export function createSourceManager({ getApi, files, cache, log, getSettings }) 
   let autoTimer = null;
   let autoStart = null;
   let activeEvaluation = null;
-  let savedEvaluation = null;
-  let savedEvaluationLoaded = false;
 
   const now = () => Date.now();
 
@@ -1553,11 +1551,8 @@ export function createSourceManager({ getApi, files, cache, log, getSettings }) 
   }
 
   function readSavedEvaluation() {
-    if (!savedEvaluationLoaded) {
-      savedEvaluation = readCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, null);
-      savedEvaluationLoaded = true;
-    }
-    return savedEvaluation;
+    // The player can clear the directory while this console remains open.
+    return readCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, null);
   }
 
   function evaluationSnapshot(job) {
@@ -1568,8 +1563,6 @@ export function createSourceManager({ getApi, files, cache, log, getSettings }) 
 
   function persistEvaluation(job) {
     const snapshot = evaluationSnapshot(job);
-    savedEvaluation = snapshot;
-    savedEvaluationLoaded = true;
     writeCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, snapshot);
     return snapshot;
   }

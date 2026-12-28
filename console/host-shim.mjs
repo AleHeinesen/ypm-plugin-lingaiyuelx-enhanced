@@ -1,6 +1,8 @@
 // 在 Node 里模拟 YesPlayMusic 插件的 host 全局对象。
 // 这样 Web 控制台能直接复用插件自己的 provider 代码，不必重写登录/加密逻辑。
 import crypto from 'node:crypto';
+import { trimCache } from './cache-budget.mjs';
+import { redactLog } from '../shared/error-text.js';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -97,22 +99,6 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
   }
 
-  function pruneOldDailyLogs(dir, retentionDays = 3) {
-    if (!existsSync(dir)) return;
-    const now = new Date();
-    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - retentionDays).getTime();
-    try {
-      for (const name of readdirSync(dir)) {
-        const m = /-(\d{4})-(\d{2})-(\d{2})\.log$/.exec(name);
-        if (!m) continue;
-        const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
-        if (ts < cutoff) {
-          try { unlinkSync(path.join(dir, name)); } catch (_) { /* 忽略 */ }
-        }
-      }
-    } catch (_) { /* 忽略 */ }
-  }
-
   function appendDailyLog(name, text) {
     if (!text) return;
     const base = String(name || '').replace(/\.log$/i, '');
@@ -135,12 +121,12 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
             } else {
               renameSync(file, archive);
             }
-            pruneOldDailyLogs(cacheLogsDir, 3);
           }
         }
       }
     } catch (_) { /* 忽略轮转异常 */ }
-    appendFileSync(file, String(text), 'utf8');
+    appendFileSync(file, redactLog(text), { encoding: 'utf8', mode: 0o600 });
+    trimCache(dataDir);
   }
 
   const cache = {
@@ -149,8 +135,9 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
       const file = cacheTarget(name);
       mkdirSync(path.dirname(file), { recursive: true });
       const temp = file + '.' + process.pid + '.tmp';
-      writeFileSync(temp, toBytes(data));
+      writeFileSync(temp, toBytes(data), { mode: 0o600 });
       renameSync(temp, file);
+      trimCache(dataDir);
       return pathToFileURL(file).href;
     },
     read(name) {
@@ -170,12 +157,12 @@ export function installHost({ dataDir, pluginDir, getSettings, onPrompt, onLog }
     clear() {
       if (!existsSync(cacheDir)) return;
       for (const entry of readdirSync(cacheDir)) {
-        try { rmSync(path.join(cacheDir, entry), { recursive: true, force: true }); } catch (_) { /* 忽略 */ }
+        rmSync(path.join(cacheDir, entry), { recursive: true, force: true });
       }
     },
     appendLog: appendDailyLog,
   };
-  pruneOldDailyLogs(cacheLogsDir, 3);
+  trimCache(dataDir);
 
   function toBytes(data) {
     if (typeof data === 'string') return Buffer.from(data, 'utf8');
