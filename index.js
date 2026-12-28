@@ -1330,7 +1330,9 @@ async function showOfficialNotice(wanted, text) {
 
 async function finishOfficialNotice(wanted, provider, account, result) {
   try {
-    const audioInfo = await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
+    const audioInfo = result?.sampleRate
+      ? { sampleRate: result.sampleRate, bitsPerSample: result.bitDepth }
+      : await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
     const text = officialNoticeText(provider, account, result, audioInfo);
     await showOfficialNotice(wanted, text);
   } catch (e) {
@@ -1341,6 +1343,11 @@ async function finishOfficialNotice(wanted, provider, account, result) {
 }
 
 async function notifyOfficialBridge(noticeId, provider, account, result) {
+  if (noticeId?.silent) {
+    const label = { name: account?.name };
+    noticeId.announce = () => notifyOfficialBridge(noticeId.trackId, provider, label, result);
+    return;
+  }
   try {
     const wanted = String(noticeId || '');
     if (!wanted) return;
@@ -1629,10 +1636,10 @@ function streamCacheKey(value, quality) {
   return String(value ?? '') + '|' + qualityKey;
 }
 
-function rememberRecentStream(key, result) {
+function rememberRecentStream(key, result, announce) {
   if (!result?.url) return;
   recentStreamResults.delete(key);
-  recentStreamResults.set(key, { result: cloneStreamResult(result), at: Date.now() });
+  recentStreamResults.set(key, { result: cloneStreamResult(result), announce, at: Date.now() });
   while (recentStreamResults.size > RECENT_STREAM_LIMIT) {
     recentStreamResults.delete(recentStreamResults.keys().next().value);
   }
@@ -1659,6 +1666,15 @@ export async function clearCache() {
   return { cleared: true };
 }
 
+// Only the winner of a silent comparison should announce its source.
+export async function streamSelected({ id, quality } = {}) {
+  const entry = recentStreamResults.get(streamCacheKey(id, quality));
+  if (!entry?.announce || Date.now() - entry.at > RECENT_STREAM_TTL_MS) return;
+  const announce = entry.announce;
+  delete entry.announce;
+  await announce();
+}
+
 export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
@@ -1670,10 +1686,15 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
   // multi-source scan.
   const flightKey = key;
   const running = inFlightStreams.get(flightKey);
-  if (running) return running.then(cloneStreamResult);
+  if (running) {
+    const result = await running;
+    if (!silent) await streamSelected({ id: value, quality });
+    return cloneStreamResult(result);
+  }
+  const notice = { trackId: value, silent };
   let shared;
-  shared = streamOnce({ id: value, quality, silent }).then((result) => {
-    rememberRecentStream(key, result);
+  shared = streamOnce({ id: value, quality, notice }).then((result) => {
+    rememberRecentStream(key, result, notice.announce);
     return result;
   }).finally(() => {
     if (inFlightStreams.get(flightKey) === shared) inFlightStreams.delete(flightKey);
@@ -1693,9 +1714,9 @@ function canFallback(provider, error) {
   return enabled() && (error?.code === 'unavailable' || (provider === 'qq' && error?.qqProbeTimeout === true));
 }
 
-async function streamOnce({ id: value, quality = '', silent = false }) {
+async function streamOnce({ id: value, quality, notice }) {
   const { provider, api, id } = target(value);
-  const noticeId = silent ? '' : value;
+  const noticeId = notice.silent ? notice : value;
   // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
   const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
   const startedAt = deadline - HOST_STREAM_BUDGET_MS;
@@ -1711,7 +1732,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
     if (!canFallback(provider, failure)) throw failure;
     const officialError = failure.message || '';
     const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
+      await luoxue.notifyFinalFailure(notice, (err && err.message) || officialError);
       return null;
     });
     if (direct) return direct;
@@ -1754,7 +1775,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
     // 这条比「按歌名去别的平台搜」准确得多，不会搜错版本。
     const officialError = e && e.message ? e.message : '';
     const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
+      await luoxue.notifyFinalFailure(notice, (err && err.message) || officialError);
       return null;
     });
     if (direct) return direct;
@@ -1766,7 +1787,6 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
 
   /** 用当前平台的官方 ID 直接向洛雪音源要地址 */
   async function tryLuoxueWithId(provider, id, quality, officialError = '', deadline, startedAt) {
-    const notice = silent ? { trackId: value, silent: true } : { trackId: value };
     if (!luoxue.listScripts().length) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
@@ -1824,6 +1844,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
       bitRate: probedBitRate || (isHiRes ? 2304000 : lossless ? 1411200
         : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000)),
     };
+    if (hit.totalBytes > 0) Object.assign(result, { size: hit.totalBytes, sizeVerified: true });
     if (Number(hit.sampleRate) > 0) result.sampleRate = Number(hit.sampleRate);
     if (Number(hit.bitsPerSample) > 0) result.bitDepth = Number(hit.bitsPerSample);
     return result;

@@ -17,7 +17,7 @@ import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
 } from './notice.js';
 import {
-  detectTrialUrl, parseAudioDuration, evaluatePlaybackClip,
+  audioTotalBytes, detectTrialUrl, parseAudioDuration, evaluatePlaybackClip,
   evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER, PROCESSED_QUALITIES, formatAudioSpec,
   normalizeCoreQuality, normalizeQualityMode, qualityModeFloor, CORE_QUALITIES,
 } from './audio-probe.js';
@@ -1859,12 +1859,8 @@ async function probePlaybackUrl(url, timeoutMs = PREFLIGHT_TIMEOUT, context = {}
       contentType === 'application/octet-stream' || contentType === '';
     const lenHeader = res.headers.get('content-length');
     const length = lenHeader == null || lenHeader === '' ? NaN : Number(lenHeader);
-    const rangeHeader = String(res.headers.get('content-range') || '');
-    const rangeTotal = rangeHeader.match(/\/(\d+)\s*$/);
-    const totalBytes = res.status === 206
-      ? (rangeTotal ? Number(rangeTotal[1]) : NaN)
-      : (Number.isFinite(length) ? length : NaN);
-    const totalSafe = Number.isFinite(totalBytes) && totalBytes > 0 ? totalBytes : 0;
+    const totalSafe = audioTotalBytes(res);
+    const totalBytes = totalSafe || NaN;
     const baseResult = {
       httpStatus: res.status,
       contentType: contentType || 'application/octet-stream',
@@ -2004,7 +2000,10 @@ async function noticeIsLive(notice) {
 
 async function notifySourceHit(name, source, notice, qualityInfo = null) {
   if (!name) return;
-  if (notice && notice.silent) return;
+  if (notice?.silent) {
+    notice.announce = () => notifySourceHit(name, source, { trackId: notice.trackId }, qualityInfo);
+    return;
+  }
   try {
     const mode = currentNoticeMode();
     if (mode === 'off') return;
@@ -2660,6 +2659,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
     const hit = {
       url, from: script.name, source, type: actualType,
+      totalBytes: probe.totalBytes,
       sampleRate: Number(probe.sampleRate) || 0,
       bitsPerSample: Number(probe.bitsPerSample) || 0,
       avgKbps: Number(probe.avgKbps) || 0,

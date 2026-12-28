@@ -1,4 +1,4 @@
-import { detectTrialUrl, matchesAudioHeader } from '../../shared/audio-probe.js';
+import { audioTotalBytes, detectTrialUrl, inspectAudio, matchesAudioHeader } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
 
 const CDN_TIMEOUT_MS = 4500;
@@ -40,7 +40,14 @@ async function verifyQQAudio(url, format, controller, deadline) {
     if (/json|html|xml|text\/plain/i.test(type) || detectTrialUrl(res.url)) return { kind: 'content', status };
     const bytes = new Uint8Array(await res.arrayBuffer());
     if (!matchesAudioHeader(bytes, format.ext)) return { kind: 'content', status };
-    return { url: url.href };
+    const size = audioTotalBytes(res);
+    const info = inspectAudio(bytes, size || NaN);
+    const result = { url: url.href };
+    if (size) Object.assign(result, { size, sizeVerified: true });
+    if (info.sampleRate) result.sampleRate = info.sampleRate;
+    if (info.bitsPerSample >= 4 && info.bitsPerSample <= 32) result.bitDepth = info.bitsPerSample;
+    if (info.avgKbps || info.headerKbps) result.bitRate = (info.avgKbps || info.headerKbps) * 1000;
+    return result;
   } catch (e) {
     // The Go fetch bridge reports transport errors as TypeError.
     const timedOut = controller.signal.aborted || e?.name === 'TimeoutError' ||
@@ -78,7 +85,7 @@ export async function probeQQAudio(data, path, filename, format, deadline, failu
       if (done) {
         active.delete(done.controller);
         const { probe, host, started } = done;
-        if (probe.url) return probe.url;
+        if (probe.url) return probe;
         failures.set(probe.kind, probe.status);
         console.warn('[qq] probe host=' + host + ' quality=' + format.level + ' result=' + probe.kind +
           ' status=' + (probe.status || '-') + ' elapsed=' + (Date.now() - started) + 'ms');

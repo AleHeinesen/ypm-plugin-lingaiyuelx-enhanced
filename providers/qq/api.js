@@ -2293,8 +2293,8 @@ export async function stream({ id, quality = '', deadline, credential: suppliedC
     if (probeDeadline == null) {
       probeDeadline = Math.min(deadline ?? Infinity, Date.now() + QQ_PROBE_BUDGET_MS);
     }
-    const url = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures);
-    if (url) return { url, type: format.ext.slice(1), quality: format.quality, bitRate: format.bitRate, level: format.level };
+    const audio = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures);
+    if (audio) return { type: format.ext.slice(1), quality: format.quality, bitRate: format.bitRate, level: format.level, ...audio };
   }
   if (failures.has('timeout')) {
     throw Object.assign(new Error(t('QQ音乐音频验证超时，请稍后重试')), {
