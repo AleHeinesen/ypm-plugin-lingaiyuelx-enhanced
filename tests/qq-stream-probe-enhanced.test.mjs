@@ -124,7 +124,9 @@ test('all qualities and CDNs share a finite probe budget and at most two active 
   assert.ok(Date.now() - start < 6700);
 });
 
-test('only probe timeouts enable configured QQ fallback in normal and automatic modes', async () => {
+test('only probe timeouts enable configured QQ fallback in normal and automatic modes', async t => {
+  const toasts = [];
+  t.mock.method(host.ui, 'toast', msg => toasts.push(msg));
   files.set('luoxue/scripts.json', JSON.stringify({ order: ['Fixture'], scripts: [{
     name: 'Fixture', importedAt: 1, enabled: true,
     source: `// @name Fixture
@@ -139,8 +141,18 @@ test('only probe timeouts enable configured QQ fallback in normal and automatic 
     settings.set('officialBridge', mode);
     const result = await fromPlugin();
     assert.equal(result.url, backup);
+    assert.equal(result.size, 3200128);
+    assert.equal(result.sizeVerified, true);
     assert.equal(result.quality, 'standard');
   }
+  assert.equal(toasts.length, 0);
+  await plugin.streamSelected({ id: 'qq:' + id, quality: 'high' });
+  assert.equal(toasts.length, 0);
+  const probes = calls.length;
+  await plugin.streamSelected({ id: 'qq:' + id, quality: 'standard' });
+  await plugin.streamSelected({ id: 'qq:' + id, quality: 'standard' });
+  assert.equal(toasts.length, 1);
+  assert.equal(calls.length, probes);
   settings.set('officialBridge', 'off');
   settings.set('fallback', 'false');
   await assert.rejects(fromPlugin(), { retryable: true, message: /超时/ });
@@ -207,4 +219,42 @@ test('a malformed CDN list is not silently replaced with a different host', asyn
   respond = audio;
   await assert.rejects(play(), { message: /不支持的音频地址/ });
   assert.equal(calls.length, 0);
+});
+
+test('QQ forwards the winning file size and FLAC resolution from the existing range probe', async () => {
+  const bytes = new Uint8Array(2048);
+  bytes.set([102, 76, 97, 67, 0, 0, 0, 34]);
+  const info = (48000n << 44n) | (1n << 41n) | (23n << 36n) | 11710800n;
+  new DataView(bytes.buffer).setBigUint64(18, info);
+  respond = () => new Response(bytes, { status: 206, headers: {
+    'content-length': '2048', 'content-range': 'bytes 0-2047/51905883',
+  } });
+  const result = await play({ quality: 'hires' });
+  assert.equal(calls.length, 1);
+  assert.equal(result.size, 51905883);
+  assert.equal(result.sizeVerified, true);
+  assert.equal(result.sampleRate, 48000);
+  assert.equal(result.bitDepth, 24);
+  assert.equal(result.bitRate, 1702000);
+});
+
+test('a partial response never supplies the slice length as the full size', async () => {
+  for (const header of ['', 'bytes 0-2047/*', 'bytes 0-2047/18', 'bytes 0-4095/51905883', 'bytes 0-2047/9007199254740992']) {
+    respond = () => new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, ...new Uint8Array(2044)]), {
+      status: 206, headers: { 'content-range': header, 'content-length': '2048' },
+    });
+    const result = await play();
+    assert.ok(!result.size && !result.sizeVerified);
+    assert.equal(result.sampleRate, 44100);
+    assert.equal(result.bitDepth, undefined);
+  }
+});
+
+test('a complete response uses the full Content-Length', async () => {
+  respond = () => new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, ...new Uint8Array(2044)]), {
+    status: 200, headers: { 'content-length': '2048' },
+  });
+  const result = await play();
+  assert.equal(result.size, 2048);
+  assert.equal(result.sizeVerified, true);
 });

@@ -333,6 +333,22 @@ export function matchesAudioHeader(bytes, ext) {
   return ext === '.mp3' && asciiAt(bytes, offset, 4) !== 'fLaC' && parseMp3Info(bytes).layer === 1;
 }
 
+// A 206 Content-Length counts the slice, never the complete audio file.
+export function audioTotalBytes(res) {
+  const encoding = res.headers.get('content-encoding');
+  if (encoding && !/^identity$/i.test(encoding)) return 0;
+  const range = res.headers.get('content-range');
+  const length = String(res.headers.get('content-length') || '').trim();
+  if (res.status === 206) {
+    const match = /^bytes\s+0-(\d+)\/(\d+)$/i.exec(String(range || '').trim());
+    if (!match || (length && (!/^\d+$/.test(length) || Number(length) !== Number(match[1]) + 1))) return 0;
+    const total = Number(match[2]);
+    return Number.isSafeInteger(total) && total > Number(match[1]) ? total : 0;
+  }
+  const total = Number(length);
+  return res.status === 200 && !range && /^\d+$/.test(length) && Number.isSafeInteger(total) ? total : 0;
+}
+
 function parseMp3Duration(bytes, totalBytes) {
   const info = parseMp3Info(bytes, totalBytes);
   return { seconds: info.seconds, exact: info.exact };

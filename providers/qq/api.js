@@ -2379,13 +2379,13 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
       }
       return '';
     } : null;
-    const url = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures, { mappedPath, validate });
-    if (url) {
+    const audio = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures, { mappedPath, validate, measured: true });
+    if (audio) {
       return {
-        url,
+        ...audio,
         type: format.ext.slice(1),
         quality: format.quality,
-        bitRate: format.bitRate,
+        bitRate: audio.bitRate || format.bitRate,
         level: format.level,
       };
     }

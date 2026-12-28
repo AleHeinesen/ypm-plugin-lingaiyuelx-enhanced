@@ -1,4 +1,4 @@
-import { detectTrialUrl, inspectAudio, matchesAudioHeader } from '../../shared/audio-probe.js';
+import { audioTotalBytes, detectTrialUrl, inspectAudio, matchesAudioHeader } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
 
 const CDN_TIMEOUT_MS = 4500;
@@ -156,9 +156,10 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
     const bytes = await readProbeBytes(response, status);
     if (!bytes) return { kind: 'content', status, reason: 'too-large' };
     if (!bytes.length || !matchesAudioHeader(bytes, format.ext)) return { kind: 'content', status };
+    const size = audioTotalBytes(response);
+    const audio = inspectAudio(bytes, size || NaN);
     let info = null;
     if (format.ext === '.flac') {
-      const audio = inspectAudio(bytes);
       if (audio.container !== 'flac' || !(audio.sampleRate > 0)) {
         return { kind: 'content', status, reason: 'flac' };
       }
@@ -174,7 +175,12 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
       const reason = options.validate({ bytes, info, format });
       if (reason) return { kind: 'content', status, reason };
     }
-    return { kind: 'ok', url: finalUrl, info, status };
+    const measured = { url: finalUrl };
+    if (size) Object.assign(measured, { size, sizeVerified: true });
+    if (audio.sampleRate) measured.sampleRate = audio.sampleRate;
+    if (audio.bitsPerSample >= 4 && audio.bitsPerSample <= 32) measured.bitDepth = audio.bitsPerSample;
+    if (audio.avgKbps || audio.headerKbps) measured.bitRate = (audio.avgKbps || audio.headerKbps) * 1000;
+    return { kind: 'ok', url: finalUrl, info, status, measured };
   })().catch((e) => {
     // Go fetch bridge 会把传输错误报成 TypeError。
     const aborted = controller.signal.aborted
@@ -220,7 +226,7 @@ export async function probeQQAudio(data, path, filename, format, deadline, failu
       if (done) {
         active.delete(done.controller);
         const { probe, host, started } = done;
-        if (probe.kind === 'ok' && probe.url) return probe.url;
+        if (probe.kind === 'ok' && probe.url) return options.measured ? probe.measured : probe.url;
         failures.set(probe.kind, probe.status);
         console.warn('[qq] probe host=' + host + ' quality=' + format.level + ' result=' + probe.kind +
           ' status=' + (probe.status || '-') + ' elapsed=' + (Date.now() - started) + 'ms');

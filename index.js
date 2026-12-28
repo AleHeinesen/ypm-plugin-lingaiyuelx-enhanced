@@ -1320,7 +1320,9 @@ async function showOfficialNotice(wanted, text) {
 
 async function finishOfficialNotice(wanted, provider, account, result) {
   try {
-    const audioInfo = await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
+    const audioInfo = result?.sampleRate
+      ? { sampleRate: result.sampleRate, bitsPerSample: result.bitDepth }
+      : await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
     const text = officialNoticeText(provider, account, result, audioInfo);
     await showOfficialNotice(wanted, text);
   } catch (e) {
@@ -1331,6 +1333,11 @@ async function finishOfficialNotice(wanted, provider, account, result) {
 }
 
 async function notifyOfficialBridge(noticeId, provider, account, result) {
+  if (noticeId?.silent) {
+    const label = { name: account?.name };
+    noticeId.announce = () => notifyOfficialBridge(noticeId.trackId, provider, label, result);
+    return;
+  }
   try {
     const wanted = String(noticeId || '');
     if (!wanted) return;
@@ -1635,10 +1642,10 @@ export function streamCacheKey(value, quality) {
   return String(value ?? '') + '|' + qualityKey;
 }
 
-function rememberRecentStream(key, result) {
+function rememberRecentStream(key, result, announce) {
   if (!result?.url) return;
   recentStreamResults.delete(key);
-  recentStreamResults.set(key, { result: cloneStreamResult(result), at: Date.now() });
+  recentStreamResults.set(key, { result: cloneStreamResult(result), announce, at: Date.now() });
   while (recentStreamResults.size > RECENT_STREAM_LIMIT) {
     recentStreamResults.delete(recentStreamResults.keys().next().value);
   }
@@ -1760,6 +1767,15 @@ export async function clearCache() {
   return { cleared: true };
 }
 
+// Only the winner of a silent comparison should announce its source.
+export async function streamSelected({ id, quality } = {}) {
+  const entry = recentStreamResults.get(streamCacheKey(id, quality));
+  if (!entry?.announce || Date.now() - entry.at > RECENT_STREAM_TTL_MS) return;
+  const announce = entry.announce;
+  delete entry.announce;
+  await announce();
+}
+
 export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
@@ -1770,10 +1786,15 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
   const live = await streamNoticeLive(value, silent);
   const flightKey = key + (silent ? '|silent' : '') + (live ? '|live' : '|prefetch');
   const running = inFlightStreams.get(flightKey);
-  if (running) return running.then(cloneStreamResult);
+  if (running) {
+    const result = await running;
+    if (!silent) await streamSelected({ id: value, quality });
+    return cloneStreamResult(result);
+  }
+  const notice = { trackId: value, silent };
   let shared;
-  shared = streamOnce({ id: value, quality, silent, live }).then((result) => {
-    rememberRecentStream(key, result);
+  shared = streamOnce({ id: value, quality, silent, live, notice }).then((result) => {
+    rememberRecentStream(key, result, notice.announce);
     return result;
   }).finally(() => {
     if (inFlightStreams.get(flightKey) === shared) inFlightStreams.delete(flightKey);
@@ -1793,10 +1814,9 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
  * 现场播放（当前曲=请求曲）首次解析失败后会在有限宽限预算内自动重试一次；
  * 预取请求（当前曲≠请求曲或当前曲未知/silent）不重试、不弹错、不喂失败统计。
  */
-async function streamOnce({ id: value, quality = '', silent = false, live = null }) {
+async function streamOnce({ id: value, quality = '', silent = false, live = null, notice }) {
   const { provider, api, id } = target(value);
-  const noticeId = silent ? '' : value;
-  const notice = silent ? { trackId: value, silent: true } : { trackId: value };
+  const noticeId = silent ? notice : value;
   const liveContext = typeof live === 'boolean' ? live : await streamNoticeLive(value, silent);
   const startedAt = Date.now();
   const initialDeadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
@@ -1922,6 +1942,7 @@ async function streamOnce({ id: value, quality = '', silent = false, live = null
         bitRate: probedBitRate || (isHiRes ? 2304000 : lossless ? 1411200
           : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000)),
       };
+      if (hit.totalBytes > 0) Object.assign(result, { size: hit.totalBytes, sizeVerified: true });
       if (Number(hit.sampleRate) > 0) result.sampleRate = Number(hit.sampleRate);
       if (Number(hit.bitsPerSample) > 0) result.bitDepth = Number(hit.bitsPerSample);
       return result;
