@@ -103,12 +103,12 @@ function searchItems(body, kind) {
   return [];
 }
 
-async function searchOnce({ query = '', kind = 'tracks', offset = 0, deadline }) {
+async function searchOnce({ query = '', kind = 'tracks', offset = 0, deadline, signal }) {
   const types = { tracks: 0, artists: 1, albums: 2, playlists: 3 };
   if (!(kind in types)) fail('unsupported', '不支持这种搜索类型');
   if (!query.trim()) return { [kind]: [], more: false };
   const start = offsetOf(offset);
-  const data = await cgi('music.search.SearchCgiService', 'DoSearchForQQMusicMobile', { query: query.trim(), search_type: types[kind], num_per_page: PAGE, page_num: Math.floor(start / PAGE) + 1, search_id: String(Date.now()) + '0', highlight: 0 }, { platform: 'desktop', timeoutMs: remainingMs(deadline) });
+  const data = await cgi('music.search.SearchCgiService', 'DoSearchForQQMusicMobile', { query: query.trim(), search_type: types[kind], num_per_page: PAGE, page_num: Math.floor(start / PAGE) + 1, search_id: String(Date.now()) + '0', highlight: 0 }, { platform: 'desktop', signal, timeoutMs: remainingMs(deadline) });
   const body = data.body || data;
   const items = searchItems(body, kind);
   const map = { tracks: mapTracks, albums: mapAlbums, artists: mapArtists, playlists: mapPlaylists }[kind];
@@ -117,12 +117,13 @@ async function searchOnce({ query = '', kind = 'tracks', offset = 0, deadline })
   return { [kind]: mapped, total, more: start + mapped.length < total && mapped.length > 0 };
 }
 
-export async function search({ query = '', kind = 'tracks', offset = 0, deadline } = {}) {
+export async function search({ query = '', kind = 'tracks', offset = 0, deadline, signal } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await searchOnce({ query, kind, offset, deadline });
+      if (signal?.aborted || remainingMs(deadline) === 0) throw new Error('deadline exceeded');
+      return await searchOnce({ query, kind, offset, deadline, signal });
     } catch (error) {
-      if (attempt >= 4 || error?.businessCode !== 2001) throw error;
+      if (signal?.aborted || attempt >= 4 || error?.businessCode !== 2001 || remainingMs(deadline) <= 300) throw error;
       await sleep(300);
     }
   }
@@ -153,13 +154,14 @@ export async function hotSearches() {
   return model.list(data?.vec_hotkey).map((item) => model.clean(item.query)).filter(Boolean);
 }
 
-async function fetchAlbumSongs(id) {
+async function fetchAlbumSongs(id, signal, deadline) {
   const rows = [];
   for (let begin = 0; begin < ALBUM_MAX; begin += ALBUM_PAGE) {
     const params = /^\d+$/.test(id)
       ? { albumId: numeric(id), begin, num: ALBUM_PAGE, order: 2 }
       : { albumMid: id, begin, num: ALBUM_PAGE, order: 2 };
-    const data = await cgi('music.musichallAlbum.AlbumSongList', 'GetAlbumSongList', params);
+    if (signal?.aborted || remainingMs(deadline) === 0) throw new Error('deadline exceeded');
+    const data = await cgi('music.musichallAlbum.AlbumSongList', 'GetAlbumSongList', params, { signal, timeoutMs: remainingMs(deadline) });
     const songs = model.list(data.songList || data.list);
     rows.push(...songs);
     const total = Number(data.totalNum || 0);
@@ -168,17 +170,17 @@ async function fetchAlbumSongs(id) {
   return rows;
 }
 
-export async function album({ id }) {
+export async function album({ id, signal, deadline }) {
   id = resourceId(id);
   const [detail, songs] = await Promise.all([
-    cgi('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', /^\d+$/.test(id) ? { albumId: numeric(id) } : { albumMId: id }),
-    fetchAlbumSongs(id),
+    cgi('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', /^\d+$/.test(id) ? { albumId: numeric(id) } : { albumMId: id }, { signal, timeoutMs: remainingMs(deadline) }),
+    fetchAlbumSongs(id, signal, deadline),
   ]);
   const meta = detail.basicInfo || detail.album || detail;
   const singers = detail.singer?.singerList || detail.singer?.singer_list || meta.singers;
   const al = model.album({ ...meta, singers });
   if (!al.id) fail('unavailable', '找不到这张专辑');
-  al.trackCount = songs.length || al.trackCount;
+  al.trackCount = Math.max(songs.length, al.trackCount || 0);
   return { album: al, tracks: mapTracks(songs).map((x) => ({ ...x, album: al })) };
 }
 
@@ -2247,7 +2249,7 @@ async function songDetail(id, options = {}) {
   id = resourceId(id);
   const existing = model.songCache.get(id);
   if (existing?.file?.media_mid) return existing;
-  const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id }, { timeoutMs: remainingMs(options.deadline) });
+  const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id }, { signal: options.signal, timeoutMs: remainingMs(options.deadline) });
   const song = j.track_info;
   if (!song) fail('unavailable', '歌曲暂不可用');
   try { model.track(song); } catch (_) { /* 异常元数据不阻断详情返回 */ }
@@ -2271,7 +2273,7 @@ const QQ_MODE_FORMATS = {
   standard: ['standard'],
 };
 
-export async function qualities({ id, allowFallback = false } = {}) {
+export async function qualities({ id, allowFallback = false, signal, deadline, matching = false } = {}) {
   const fallbackList = [
     { id: 'standard', bitRate: 128000, format: 'mp3', available: true },
     { id: 'high', bitRate: 320000, format: 'mp3', available: true },
@@ -2280,8 +2282,9 @@ export async function qualities({ id, allowFallback = false } = {}) {
   ];
   let song;
   try {
-    song = await songDetail(id);
-  } catch (_) {
+    song = await songDetail(id, { signal, deadline });
+  } catch (error) {
+    if (matching) throw error;
     return fallbackList;
   }
   const file = song?.file || {};
@@ -2312,7 +2315,10 @@ export async function qualities({ id, allowFallback = false } = {}) {
     },
   ];
   const hasAnySize = specs.some((s) => s.size > 0);
-  if (!hasAnySize) return fallbackList;
+  if (!hasAnySize) {
+    if (matching) throw new Error('missing quality data');
+    return fallbackList;
+  }
   const out = [];
   for (const s of specs) {
     if (s.size <= 0) {

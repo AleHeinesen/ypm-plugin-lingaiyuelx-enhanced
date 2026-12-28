@@ -331,6 +331,15 @@ export function rankOfficialSearchResult(detail, result, limit = 3) {
 }
 
 export function rankOfficialCandidates(detail, tracks, limit = 3) {
+  if (typeof globalThis.host?.matchTracks === 'function') {
+    const target = {
+      name: detail.title, album: detail.album, duration: Math.round(Number(detail.duration || 0) * 1000),
+      artists: detail.artists || String(detail.artist || '').split(/\s+[\/&]\s+|[、,，]/).filter(Boolean),
+      isrc: detail.isrc, trackNo: detail.trackNo, disc: detail.disc,
+    };
+    return globalThis.host.matchTracks(target, tracks).filter(row => row.confident)
+      .slice(0, Math.max(1, Number(limit) || 3)).map(({ id, score }) => ({ id, score }));
+  }
   const ranked = [];
   const seen = new Set();
   const max = Math.max(1, Number(limit) || 3);

@@ -194,6 +194,15 @@ function requiresPaidPlay(value, raw = value) {
   return Number.isFinite(flag) && flag > 0;
 }
 
+function recordingFields(value) {
+  const fields = {};
+  if (Number(value.index_album) > 0) fields.trackNo = Number(value.index_album);
+  if (Number(value.index_cd) > 0) fields.disc = Number(value.index_cd);
+  if (value.isrc) fields.isrc = String(value.isrc);
+  if (Array.isArray(value.alias)) fields.aliases = value.alias.filter(a => typeof a === "string").slice(0, 8);
+  return fields;
+}
+
 export function track(raw = {}) {
   const value = raw.songInfo || raw.song_info || raw.musicData || raw.track || raw;
   const id = String(
@@ -206,12 +215,11 @@ export function track(raw = {}) {
     name: value.albumname || value.albumName || value.album_name,
   };
   const rawArtists = arr(value.singer || value.singers || value.artist || value.artists);
-  let duration = Number(value.interval ?? value.duration ?? 0);
-  if (duration > 0 && duration < 10000) duration *= 1000;
-  else if (duration > 0 && !Number.isFinite(duration)) duration = 0;
+  const duration = value.interval != null ? Number(value.interval) * 1000 : Number(value.duration ?? 0);
   const status = Number(value.status ?? 0);
   return {
     id,
+    ...recordingFields(value),
     name: clean(value.title || value.name || value.songname || value.songName) || t("未知歌曲"),
     artists: rawArtists.map(artist).filter((item) => item.id || item.name),
     album: album(rawAlbum),
@@ -254,12 +262,11 @@ export function playlistTrack(raw = {}) {
       return { id: aid, name, imageUrl: coverUrl("T001", mid, 500) || undefined };
     })
     .filter((item) => item.id || item.name);
-  let duration = Number(value.interval ?? value.duration ?? 0);
-  if (duration > 0 && duration < 10000) duration *= 1000;
-  else if (duration > 0 && !Number.isFinite(duration)) duration = 0;
+  const duration = value.interval != null ? Number(value.interval) * 1000 : Number(value.duration ?? 0);
   const status = Number(value.status ?? 0);
   return {
     id,
+    ...recordingFields(value),
     name: clean(value.title || value.name || value.songname || value.songName) || t("未知歌曲"),
     artists,
     album: {
@@ -290,6 +297,7 @@ export function playlist(value = {}, options = {}) {
   const fixed = opts.fixed ?? (mine && dirid === 201);
   const result = {
     id,
+    ...recordingFields(value),
     name: clean(value.title || value.dissname || value.name || value.dirName || value.diss_name) || t("未命名歌单"),
     imageUrl,
     description: description || undefined,

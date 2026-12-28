@@ -37,8 +37,19 @@ export function album(x = {}) {
   return record;
 }
 
+function recordingFields(x) {
+  const fields = {};
+  const aliases = [x.alia, x.tns, x.alias].filter(Array.isArray).flat().filter(v => typeof v === "string" && v.trim());
+  if (aliases.length) fields.aliases = [...new Set(aliases)].slice(0, 8);
+  if (Number(x.no) > 0) fields.trackNo = Number(x.no);
+  if (Number(x.cd) > 0) fields.disc = Number(x.cd);
+  if (x.isrc) fields.isrc = String(x.isrc);
+  return fields;
+}
+
 export function track(x = {}, privilege = {}) {
   return {
+    ...recordingFields(x),
     id: sid(x.id), name: x.name || t("未知歌曲"), artists: (x.ar || x.artists || []).map(artist),
     album: album(x.al || x.album || {}), duration: x.dt ?? x.duration ?? 0,
     url: `https://music.163.com/song?id=${sid(x.id)}`,
@@ -56,6 +67,7 @@ export function playlistTrack(x = {}, privilege = {}) {
   const trackId = sid(x.id);
   const al = x.al || x.album || {};
   return {
+    ...recordingFields(x),
     id: trackId,
     name: x.name || t("未知歌曲"),
     artists: (x.ar || x.artists || []).map((a) => {
