@@ -176,7 +176,8 @@ export function buildTerminalLogSpec(platform, scriptPath) {
     ? ['powershell.exe', '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', target]
     : ['sh', target];
   // Windows 右键命令按 PowerShell 语法复制：单引号字面量可避免双引号内 $() 展开与
-  // 反引号/&/%VAR% 二次解析；控制台直接 spawn 同一 argv，不经过 shell/cmd 拼接。
+  // 反引号/&/%VAR% 二次解析；控制台通过隐藏 PowerShell 启动器（环境变量 JSON 传参 + Start-Process）
+  // 使用同一 argv 打开可见窗口，不经过 shell/cmd 拼接。
   const command = isWindows
     ? 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ' + psQuote(target)
     : 'sh ' + shQuote(target);

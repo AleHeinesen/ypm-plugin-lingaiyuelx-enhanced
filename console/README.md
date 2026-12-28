@@ -49,7 +49,7 @@ node 的位置也会依次尝试各平台常见安装路径（Homebrew、`/usr/b
 server.mjs         HTTP 服务 + API
 host-shim.mjs      在 Node 里模拟宿主的 host 全局
 sources.mjs        订阅 liuyunss/LX-source、pdone/lx-music-source、dialen2/lx-music-source、Miao-moe/Lumen-Music-Source 与 hebijunge/musicfree-plugins（六源合一）、平台×音质能力实测与音源评测任务
-logcmd.mjs         跨平台终端启动方案（Windows 直接启动 PowerShell / pwsh、macOS Terminal、Linux 常见终端）
+logcmd.mjs         跨平台终端启动方案（Windows 隐藏启动器 + Start-Process 打开可见 PowerShell / pwsh、macOS Terminal、Linux 常见终端）
 index.html         前端（单文件：音源管理 / 音源评测 / 账号与设置）
 启动管理控制台.bat   Windows 手动启动
 启动管理控制台.sh    macOS / Linux 手动启动
@@ -129,13 +129,13 @@ Node shim 每次读写 `storage.json` 前会检查磁盘上的新版本，避免
 - 控制台「账号与设置 → 查看插件诊断」通过 `GET /api/debug/diagnostics` 读取该文件，每 1.2 秒刷新，显示行数/字节数，支持复制与 `POST /api/debug/diagnostics/clear` 清空
 - 「在终端查看日志」与诊断弹窗的「终端查看」调用 `POST /api/debug/logs`（别名 `/api/debug/terminal`），与播放页右键「复制终端命令」共用 `shared/terminal-command.js`：写入同一份 `dataDir/files/logs/open-terminal-logs.ps1`（Windows）或 `open-terminal-logs.sh`（macOS / Linux）脚本，并生成同一条终端命令，在原生终端窗口中运行。脚本只跟踪插件 `diagnostics.log`，不合并宿主 `logs/app.log`，不清屏、不依赖 Node；终端内按 `Ctrl+C` 退出
 - 播放页右键「复制终端命令」会复制上述同一条运行命令，由用户自行粘贴到终端执行；Windows 命令使用 PowerShell 单引号字面量，请粘贴到 PowerShell 运行（不要粘贴到 cmd），macOS / Linux 粘贴到 sh 终端。控制台「终端查看」使用同一脚本与命令。脚本只增量追加插件诊断日志，不清屏，不依赖 Node，也不需要新增本机程序权限。
-- 终端启动：Windows 直接 spawn `powershell.exe`（缺失时回退 `pwsh.exe`）并传入与右键命令相同的 `['-NoLogo','-NoExit','-ExecutionPolicy','Bypass','-File', <脚本路径>]` 参数，不经过 `cmd.exe` / `-Command` 拼接；macOS 用 `osascript` 打开 Terminal.app，iTerm2 备用；Linux 依次尝试 `x-terminal-emulator`、`gnome-terminal`、`kgx`、`konsole`、`xfce4-terminal`、`kitty`、`alacritty`、`wezterm`、`foot`、`terminator`、`xterm`、`urxvt`。全部不可用时返回与右键菜单相同的命令，前端自动复制到剪贴板并提示
+- 终端启动：Windows 使用隐藏的 `powershell.exe` 启动器（缺失或启动失败时回退 `pwsh.exe`），固定启动器脚本从 `YPM_TERMINAL_ARGS` 环境变量读取 JSON 参数数组，按 Windows 命令行规则逐个引用后调用 `Start-Process` 打开**可见的 PowerShell 终端窗口**，实际执行与右键命令相同的 `['-NoLogo','-NoExit','-ExecutionPolicy','Bypass','-File', <脚本路径>]`；不经过 `cmd.exe`，也不把 dataDir/scriptPath 拼进可展开的命令字符串。启动器自身隐藏运行，只有退出码为 0 才算启动成功；退出码非 0、启动超时或可执行文件不可用会继续回退 `pwsh.exe`，两者都失败才返回与右键菜单相同的命令，前端自动复制到剪贴板并提示。macOS 用 `osascript` 打开 Terminal.app，iTerm2 备用；Linux 依次尝试 `x-terminal-emulator`、`gnome-terminal`、`kgx`、`konsole`、`xfce4-terminal`、`kitty`、`alacritty`、`wezterm`、`foot`、`terminator`、`xterm`、`urxvt`。全部不可用时返回与右键菜单相同的命令，前端自动复制到剪贴板并提示
 - 找不到可用终端时返回的命令与右键菜单完全一致：Windows 为 `powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File '<脚本路径>'`（PowerShell 单引号字面量），macOS / Linux 为 `sh '<脚本路径>'`；也可直接从右键菜单「复制终端命令」获取同一条命令手动运行
 
 ## 安全
 
 - 只监听 `127.0.0.1`，不对外网开放
-- 终端脚本路径按平台安全引用（Windows 使用 PowerShell 单引号字面量并把 `'` 双写，`$()`、`%VAR%`、`&`、反引号等均按字面量传入；控制台直接 spawn PowerShell，不经过 shell/cmd 拼接；Unix 使用单引号转义），路径含空格、引号或元字符也不会破坏命令结构或触发命令执行
+- 终端脚本路径按平台安全引用（Windows 使用 PowerShell 单引号字面量并把 `'` 双写，`$()`、`%VAR%`、`&`、反引号等均按字面量传入；控制台启动器通过环境变量 JSON 传递参数并按 Windows 命令行规则引用，不经过 shell/cmd 拼接；Unix 使用单引号转义），路径含空格、引号或元字符也不会破坏命令结构或触发命令执行
 - **没有鉴权**，本机任何程序都能访问
 - 持有明文凭据（存 `files/credentials.json`，旧版本在 `storage.json` 里的凭据首次使用时迁入；迁入后不再回读旧键，退出登录不会复活）。不用 `host.storage` 存凭据的原因：宿主只在首次访问时读入内存、之后每次写入整表回写文件，播放器内存里的旧表会在控制台登录后把凭据覆盖掉；`files` 每次操作都重读磁盘，两边写入互不覆盖。非凭据状态（设置覆盖值、缓存等）仍走 `storage.json`。
 - 用完可以关掉：控制台会随宿主退出

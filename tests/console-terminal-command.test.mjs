@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -159,11 +159,19 @@ test('logcmd 原生终端计划运行 shared/terminal-command.js 生成的同一
   const winSpec = terminalCommand.buildTerminalLogSpec('win32', 'C:\\data dir\\files\\logs\\open-terminal-logs.ps1');
   const winPlan = planTerminalWindow('win32', { argv: winSpec.argv, cwd: tmpdir() });
   assert.equal(winPlan.cmd, 'powershell.exe');
-  assert.deepEqual(winPlan.args, ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', winSpec.scriptPath]);
+  assert.deepEqual(winPlan.args.slice(0, 5), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+  assert.match(winPlan.args[5], /Start-Process -FilePath \$exe -ArgumentList \$argLine -WindowStyle Normal/);
+  assert.match(winPlan.args[5], /YPM_TERMINAL_ARGS/);
+  assert.equal(winPlan.waitForExit, true);
+  assert.equal(winPlan.env.YPM_TERMINAL_EXE, 'powershell.exe');
+  assert.deepEqual(JSON.parse(winPlan.env.YPM_TERMINAL_ARGS), ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', winSpec.scriptPath]);
+  assert.ok(!winPlan.args.join(' ').includes(winSpec.scriptPath), '脚本路径不能拼进启动器命令行');
   assert.equal(winPlan.fallbacks.length, 1);
   assert.equal(winPlan.fallbacks[0].cmd, 'pwsh.exe');
   assert.deepEqual(winPlan.fallbacks[0].args, winPlan.args);
-  assert.doesNotMatch(JSON.stringify(winPlan), /cmd\.exe|-Command|"start"/);
+  assert.equal(winPlan.fallbacks[0].env.YPM_TERMINAL_EXE, 'pwsh.exe');
+  assert.deepEqual(JSON.parse(winPlan.fallbacks[0].env.YPM_TERMINAL_ARGS), JSON.parse(winPlan.env.YPM_TERMINAL_ARGS));
+  assert.doesNotMatch(JSON.stringify(winPlan), /cmd\.exe|"start"/);
 
   const linuxSpec = terminalCommand.buildTerminalLogSpec('linux', '/home/a b/files/logs/open-terminal-logs.sh');
   const linuxPlan = planTerminalWindow('linux', { argv: linuxSpec.argv, cwd: tmpdir() });
@@ -178,64 +186,147 @@ test('logcmd 原生终端计划运行 shared/terminal-command.js 生成的同一
 function fakeChild(outcome) {
   const child = new EventEmitter();
   child.unref = () => {};
+  child.kill = () => { child.killed = true; };
   queueMicrotask(() => {
     if (outcome === 'error') {
       child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
-    } else {
-      child.emit('spawn');
+      return;
     }
+    child.emit('spawn');
+    if (outcome === 'exit0') child.emit('exit', 0, null);
+    if (outcome === 'exit1') child.emit('exit', 1, null);
+    if (outcome === 'signal') child.emit('exit', null, 'SIGTERM');
   });
   return child;
 }
 
-test('logcmd Windows 直接 spawn PowerShell，失败时回退 pwsh，全部失败可返回手动命令', async () => {
+test('logcmd Windows 通过隐藏启动器打开可见 PowerShell，退出码失败回退 pwsh，全部失败返回手动命令', async () => {
   const { planTerminalWindow, launchTerminalPlan } = await import(LOGCMD_URL);
   const scriptPath = "C:\\data $() %FOO% & 'q'\\files\\logs\\open-terminal-logs.ps1";
   const spec = terminalCommand.buildTerminalLogSpec('win32', scriptPath);
   const plan = planTerminalWindow('win32', { argv: spec.argv, cwd: tmpdir() });
   assert.equal(plan.cmd, 'powershell.exe');
   assert.equal(plan.fallbacks[0].cmd, 'pwsh.exe');
+  const childArgs = ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
 
-  // 首选 powershell.exe 失败（例如 ENOENT），应真实尝试 pwsh.exe 并成功。
+  // 首选 powershell.exe 启动器退出码非 0，应回退 pwsh.exe 并成功（退出 0）。
   const calls = [];
   const launched = await launchTerminalPlan(plan, {
     cwd: tmpdir(),
-    timeoutMs: 100,
+    exitTimeoutMs: 100,
     spawnImpl: (cmd, args, opts) => {
       calls.push({ cmd, args, opts });
-      return fakeChild(calls.length === 1 ? 'error' : 'spawn');
+      return fakeChild(calls.length === 1 ? 'exit1' : 'exit0');
     },
   });
   assert.equal(launched.ok, true);
   assert.equal(launched.attempt.via, 'PowerShell (pwsh)');
   assert.deepEqual(launched.tried, ['PowerShell', 'PowerShell (pwsh)']);
   assert.equal(launched.failures.length, 1);
+  assert.match(launched.failures[0], /启动器退出码 1/);
   assert.equal(calls.length, 2);
   assert.equal(calls[0].cmd, 'powershell.exe');
   assert.equal(calls[1].cmd, 'pwsh.exe');
   for (const call of calls) {
-    assert.deepEqual(call.args, ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', scriptPath]);
-    assert.equal(call.opts.detached, true);
+    assert.deepEqual(call.args.slice(0, 5), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command']);
+    assert.match(call.args[5], /Start-Process -FilePath \$exe -ArgumentList \$argLine -WindowStyle Normal/);
+    assert.equal(call.opts.detached, false);
     assert.equal(call.opts.stdio, 'ignore');
-    assert.equal(call.opts.windowsHide, false);
+    assert.equal(call.opts.windowsHide, true);
     assert.equal(call.opts.cwd, tmpdir());
+    assert.equal(call.opts.env.YPM_TERMINAL_EXE, call.cmd);
+    assert.deepEqual(JSON.parse(call.opts.env.YPM_TERMINAL_ARGS), childArgs);
+    assert.ok(!call.args.join(' ').includes(scriptPath), '路径只经环境变量传入，不能拼进命令文本');
+    assert.ok(call.cmd !== 'cmd.exe' && call.cmd !== 'cmd');
   }
 
-  // 两个候选都失败：返回失败列表，路由据此回传与右键相同的 command。
+  // 首选 ENOENT、回退退出码非 0：全部失败，路由据此回传与右键相同的 command。
   const failedCalls = [];
   const failed = await launchTerminalPlan(plan, {
     cwd: tmpdir(),
-    timeoutMs: 100,
+    exitTimeoutMs: 100,
     spawnImpl: (cmd, args, opts) => {
       failedCalls.push({ cmd, args, opts });
-      return fakeChild('error');
+      return fakeChild(failedCalls.length === 1 ? 'error' : 'exit1');
     },
   });
   assert.equal(failed.ok, false);
   assert.deepEqual(failed.tried, ['PowerShell', 'PowerShell (pwsh)']);
   assert.equal(failed.failures.length, 2);
+  assert.match(failed.failures[1], /启动器退出码 1/);
   assert.equal(failedCalls.length, 2);
   assert.ok(failedCalls.every((call) => call.cmd !== 'cmd.exe' && call.cmd !== 'cmd'));
+
+  // 启动器一直不退出：超时算失败并 kill，再回退下一个候选。
+  const timeoutCalls = [];
+  const timeoutChild = fakeChild('spawn');
+  const timedOut = await launchTerminalPlan(plan, {
+    cwd: tmpdir(),
+    exitTimeoutMs: 20,
+    spawnImpl: (cmd, args, opts) => {
+      timeoutCalls.push({ cmd, args, opts });
+      return timeoutCalls.length === 1 ? timeoutChild : fakeChild('exit0');
+    },
+  });
+  assert.equal(timedOut.ok, true);
+  assert.equal(timedOut.attempt.via, 'PowerShell (pwsh)');
+  assert.equal(timeoutChild.killed, true);
+  assert.match(timedOut.failures[0], /启动超时/);
+});
+
+test('Windows 隐藏进程：启动器参数转义后真实执行脚本写入 marker（不弹可见窗口）', { timeout: 20000 }, async (t) => {
+  if (process.platform !== 'win32') {
+    t.skip('仅在 Windows 运行隐藏 PowerShell 进程测试');
+    return;
+  }
+  const probeExe = ['powershell.exe', 'pwsh.exe'].find((exe) => {
+    const probe = spawnSync(exe, [
+      '-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString()',
+    ], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+    return !probe.error && probe.status === 0;
+  });
+  if (!probeExe) {
+    t.skip('当前环境没有可用的 powershell.exe 或 pwsh.exe');
+    return;
+  }
+
+  const { planTerminalWindow } = await import(LOGCMD_URL);
+  const base = mkdtempSync(path.join(tmpdir(), 'ypm hidden launch '));
+  const dir = path.join(base, "ypm $(Write-Output PWNED) %FOO% & 'q' `tick");
+  mkdirSync(dir, { recursive: true });
+  const script = path.join(dir, 'open-terminal-logs.ps1');
+  const marker = path.join(base, 'marker.txt');
+  const psLiteral = (value) => "'" + String(value).replace(/'/g, "''") + "'";
+  writeFileSync(script, [
+    "$ErrorActionPreference = 'Stop'",
+    '[System.IO.File]::WriteAllText(' + psLiteral(marker) + ', $PSCommandPath)',
+    'Stop-Process -Id $PID -Force',
+    '',
+  ].join('\r\n'), 'utf8');
+  t.after(() => {
+    try { rmSync(base, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  });
+
+  const spec = terminalCommand.buildTerminalLogSpec('win32', script);
+  const plan = planTerminalWindow('win32', { argv: [probeExe, ...spec.argv.slice(1)], cwd: tmpdir() });
+  // 自动化测试禁止弹出可见终端窗口：保留同一启动器参数转义与子进程 -File 调用，
+  // 仅把可见窗口启动行替换成 -NoNewWindow -Wait，并以 windowsHide:true 隐藏运行。
+  const visibleLine = 'Start-Process -FilePath $exe -ArgumentList $argLine -WindowStyle Normal';
+  const hiddenLine = 'Start-Process -FilePath $exe -ArgumentList $argLine -NoNewWindow -Wait';
+  assert.ok(plan.args[5].includes(visibleLine), '产品启动器应使用可见窗口启动行');
+  const hiddenLauncher = plan.args[5].replace(visibleLine, hiddenLine);
+  assert.ok(hiddenLauncher.includes(hiddenLine));
+  const result = spawnSync(probeExe, [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', hiddenLauncher,
+  ], {
+    env: { ...process.env, ...plan.env, YPM_TERMINAL_EXE: probeExe },
+    encoding: 'utf8',
+    timeout: 10000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr || (result.error && result.error.message) || '隐藏启动器失败');
+  assert.equal(existsSync(marker), true, '隐藏 PowerShell 进程应执行脚本并写入 marker');
+  assert.equal(readFileSync(marker, 'utf8'), realpathSync.native(script), '脚本收到的路径应与原始字面量路径一致');
 });
 
 test('控制台 /api/debug/logs 无可用终端时返回与右键菜单一致的 command/scriptPath', { timeout: 20000 }, async (t) => {
@@ -330,10 +421,13 @@ test('控制台与右键共用终端命令，前端保留复制兜底且 9 个 l
   assert.equal(existsSync(path.join(ROOT, 'console', 'logtail.mjs')), false, '旧 logtail.mjs 应已删除');
 
   const logcmdSrc = readFileSync(path.join(ROOT, 'console', 'logcmd.mjs'), 'utf8');
-  assert.doesNotMatch(logcmdSrc, /logtail|manualCommand|winQuote|cmd\.exe|-Command/);
+  assert.doesNotMatch(logcmdSrc, /logtail|manualCommand|winQuote|cmd\.exe/);
   assert.match(logcmdSrc, /export async function launchTerminalPlan/);
-  assert.match(logcmdSrc, /cmd: 'powershell\.exe'/);
-  assert.match(logcmdSrc, /cmd: 'pwsh\.exe'/);
+  assert.match(logcmdSrc, /Start-Process -FilePath \$exe -ArgumentList \$argLine -WindowStyle Normal/);
+  assert.match(logcmdSrc, /YPM_TERMINAL_ARGS/);
+  assert.match(logcmdSrc, /waitForExit: true/);
+  assert.match(logcmdSrc, /exe: 'powershell\.exe'/);
+  assert.match(logcmdSrc, /exe: 'pwsh\.exe'/);
 
   const html = readFileSync(path.join(ROOT, 'console', 'index.html'), 'utf8');
   assert.match(html, /终端窗口只跟踪插件诊断日志（diagnostics\.log）/);
