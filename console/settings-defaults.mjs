@@ -1,5 +1,6 @@
 // 插件设置默认值读取（独立纯模块便于离线测试与控制台默认值兜底）。
 import { readFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_PLUGIN_SETTINGS = Object.freeze({
@@ -13,6 +14,7 @@ export const DEFAULT_PLUGIN_SETTINGS = Object.freeze({
   noticeMode: 'unique',
   fallback: true,
   hideLyricTranslation: false,
+  downloadDir: path.resolve(path.join(os.homedir(), 'Music', 'YesPlayMusic')),
 });
 
 export function readPluginSettingDefaults(pluginDir) {

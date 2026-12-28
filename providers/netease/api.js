@@ -3,7 +3,7 @@ import { scoped, qualityOf } from '../../shared/storage.js';
 const store = scoped('netease');
 import * as model from "./models.js";
 import { t } from "./i18n.js";
-import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from "../../shared/audio-probe.js";
+import { detectTrialUrl, normalizeQualityMode, normalizeCoreQuality, qualityModeBand, qualityRank } from "../../shared/audio-probe.js";
 import { remainingMs } from "../../shared/deadline.js";
 import { cleanErrorText } from "../../shared/error-text.js";
 import { credGet, credSet } from "../../shared/credential-store.js";
@@ -1363,9 +1363,10 @@ export async function browse({ page = "" }) {
   };
 }
 
-export async function stream({ id: value, quality = "high", deadline, credential }) {
+export async function stream({ id: value, quality, deadline, credential }) {
   if (isPodcastTrack(value)) return podcasts.stream({ id: value, deadline });
-  const mode = qualityOf('netease');
+  // 尊重显式传入的音质（下载等功能指定档位），非法/缺省时回退当前设置。
+  const mode = normalizeQualityMode(quality) || qualityOf('netease');
   const songId = id(value);
   const cookies = credential?.cookies?.MUSIC_U ? credential.cookies : null;
   const loggedIn = Boolean(cookies) || hasSession();

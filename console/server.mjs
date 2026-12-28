@@ -20,6 +20,7 @@ import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
+import { createDownloadManager, validateDownloadDirInput, ensureDownloadDir } from './download-manager.mjs';
 import { createProbeLogger } from './probe-log.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -240,6 +241,15 @@ const sourceManager = createSourceManager({
   files: hostBridge.files,
   log,
   getSettings: readSettings,
+});
+
+const downloadManager = createDownloadManager({
+  getSettings: readSettings,
+  logger: {
+    info: (message) => log(String(message)),
+    warn: (message) => log(String(message)),
+    debug: () => {},
+  },
 });
 
 function bumpLoginEpoch(name) {
@@ -490,7 +500,7 @@ function validateSettingsPatch(rawPatch) {
   }
   const clean = {};
   for (const key of Object.keys(rawPatch)) {
-    const value = rawPatch[key];
+    let value = rawPatch[key];
     if (Object.prototype.hasOwnProperty.call(SETTINGS_ENUMS, key)) {
       if (typeof value !== 'string' || !SETTINGS_ENUMS[key].includes(value)) {
         throw new HttpError(400, '设置项 ' + key + ' 的类型或取值不合法');
@@ -502,6 +512,12 @@ function validateSettingsPatch(rawPatch) {
     } else if (key === 'sourceName') {
       if (typeof value !== 'string' || value.length > 256) {
         throw new HttpError(400, '设置项 sourceName 的类型不合法');
+      }
+    } else if (key === 'downloadDir') {
+      try {
+        value = validateDownloadDirInput(value);
+      } catch (e) {
+        throw new HttpError(400, e && e.message ? e.message : '下载目录不合法');
       }
     } else {
       throw new HttpError(400, '未知设置项：' + key);
@@ -601,6 +617,136 @@ function readBody(req) {
   });
 }
 
+function downloadJobResponse(res, code, job, extra = {}) {
+  return json(res, code, {
+    ok: true,
+    duplicate: Boolean(extra.duplicate),
+    job,
+    ...(job || {}),
+    ...downloadManager.state(),
+  });
+}
+
+function downloadBodyId(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, '请求体必须是 JSON 对象');
+  }
+  for (const key of Object.keys(body)) {
+    if (key !== 'id' && key !== 'taskId') throw new HttpError(400, '未知参数：' + key);
+  }
+  const raw = body.id !== undefined ? body.id : body.taskId;
+  if (typeof raw !== 'string' || !raw.trim()) throw new HttpError(400, '缺少任务 id');
+  const id = raw.trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new HttpError(400, '任务 id 不合法');
+  return id;
+}
+
+function downloadPathId(raw) {
+  let id = String(raw || '');
+  try { id = decodeURIComponent(id); } catch { throw new HttpError(400, '任务 id 不合法'); }
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new HttpError(400, '任务 id 不合法');
+  return id;
+}
+
+async function handleDownloadRoutes(req, res, url) {
+  const method = String(req.method || 'GET').toUpperCase();
+  const pathname = url.pathname;
+
+  if (pathname === '/api/download-dir') {
+    if (method === 'GET') {
+      return json(res, 200, {
+        ok: true,
+        downloadDir: downloadManager.getDownloadDir(),
+        defaultDir: downloadManager.getDefaultDir(),
+      }), true;
+    }
+    if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, '请求体必须是 JSON 对象');
+    }
+    for (const key of Object.keys(body)) {
+      if (key !== 'dir' && key !== 'downloadDir') throw new HttpError(400, '未知参数：' + key);
+    }
+    if (body.dir !== undefined && body.downloadDir !== undefined) throw new HttpError(400, '只能指定一个下载目录字段');
+    const rawDir = body.dir !== undefined ? body.dir : body.downloadDir;
+    if (rawDir === undefined) throw new HttpError(400, '缺少下载目录');
+    const patch = validateSettingsPatch({ downloadDir: rawDir });
+    let dir;
+    try {
+      dir = await ensureDownloadDir(patch.downloadDir);
+    } catch (e) {
+      throw new HttpError(e && e.status >= 400 && e.status < 600 ? e.status : 400, e && e.message ? e.message : '下载目录不可用');
+    }
+    const state = downloadManager.state();
+    if (!state.active && !state.queued) {
+      try { await downloadManager.cleanupParts(dir); } catch { /* 清理残留尽力而为 */ }
+    }
+    writeSettings({ ...readStoredSettings(), downloadDir: dir });
+    log('下载目录已设置为: ' + dir);
+    return json(res, 200, { ok: true, downloadDir: dir, defaultDir: downloadManager.getDefaultDir() }), true;
+  }
+
+  if (pathname === '/api/downloads') {
+    if (method !== 'GET') throw new HttpError(405, '不支持的请求方法');
+    return json(res, 200, { ok: true, ...downloadManager.state() }), true;
+  }
+
+  if (pathname === '/api/download') {
+    if (method === 'GET') {
+      const raw = url.searchParams.get('id') || url.searchParams.get('taskId') || '';
+      const id = downloadPathId(raw);
+      const job = downloadManager.get(id);
+      if (!job) throw new HttpError(404, '下载任务不存在');
+      return json(res, 200, { ok: true, job, ...job }), true;
+    }
+    if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, '请求体必须是 JSON 对象');
+    }
+    const result = await downloadManager.enqueue(body);
+    return downloadJobResponse(res, 200, result.job, { duplicate: result.duplicate }), true;
+  }
+
+  if (pathname === '/api/download/cancel' || pathname === '/api/download/retry') {
+    if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+    const id = downloadBodyId(await readBody(req));
+    const job = pathname.endsWith('/cancel')
+      ? await downloadManager.cancel(id)
+      : await downloadManager.retry(id);
+    return downloadJobResponse(res, 200, job), true;
+  }
+
+  if (pathname === '/api/download/clear') {
+    if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+    const body = await readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new HttpError(400, '请求体必须是 JSON 对象');
+    }
+    const result = downloadManager.clear();
+    return json(res, 200, { ok: true, cleared: result.cleared, ...downloadManager.state() }), true;
+  }
+
+  const single = /^\/api\/downloads?\/([^/]+)(?:\/(cancel|retry))?$/.exec(pathname);
+  if (single) {
+    const id = downloadPathId(single[1]);
+    const action = single[2];
+    if (action) {
+      if (method !== 'POST') throw new HttpError(405, '不支持的请求方法');
+      await readBody(req);
+      const job = action === 'cancel' ? await downloadManager.cancel(id) : await downloadManager.retry(id);
+      return downloadJobResponse(res, 200, job), true;
+    }
+    if (method !== 'GET') throw new HttpError(405, '不支持的请求方法');
+    const job = downloadManager.get(id);
+    if (!job) throw new HttpError(404, '下载任务不存在');
+    return json(res, 200, { ok: true, job, ...job }), true;
+  }
+
+  return false;
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   try {
@@ -628,6 +774,8 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(html);
     }
+
+    if (await handleDownloadRoutes(req, res, url)) return;
 
     if (url.pathname === '/api/provider' && req.method === 'GET') {
       const saved = String(readSettings().activeProvider || '').trim();
@@ -687,6 +835,13 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = validateSettingsPatch(await readBody(req));
+      if (Object.prototype.hasOwnProperty.call(patch, 'downloadDir')) {
+        try {
+          patch.downloadDir = await ensureDownloadDir(patch.downloadDir);
+        } catch (e) {
+          throw new HttpError(e && e.status >= 400 && e.status < 600 ? e.status : 400, e && e.message ? e.message : '下载目录不可用');
+        }
+      }
       writeSettings({ ...readStoredSettings(), ...patch });
       if (Object.prototype.hasOwnProperty.call(patch, 'activeProvider')) forceProviderOverride(String(patch.activeProvider || '').trim());
       return json(res, 200, { ok: true, settings: readSettings() });
@@ -1352,6 +1507,7 @@ const server = http.createServer(async (req, res) => {
 // 启动就把数据目录建好，避免第一次写设置时才报错
 mkdirSync(DATA_DIR, { recursive: true });
 initSampleTracks();
+downloadManager.init().catch((e) => log('[download] 启动清理失败：' + (e && e.message ? e.message : String(e))));
 
 server.on('error', (e) => {
   if (e && e.code === 'EADDRINUSE') {

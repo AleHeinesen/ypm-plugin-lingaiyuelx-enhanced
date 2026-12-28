@@ -592,6 +592,23 @@
     .eval-source-head { flex-direction: column; }
     .eval-source-side { justify-content: flex-start; }
   }
+  .dl-dir-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .dl-dir-row input { flex: 1 1 320px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line-soft); border-radius: 8px; background: rgba(0, 0, 0, .2); color: var(--text); font-size: 12px; }
+  .dl-notice { margin: 8px 0 12px; font-size: 12px; line-height: 1.6; }
+  .dl-list { display: flex; flex-direction: column; gap: 8px; }
+  .dl-item { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: 9px; background: rgba(0, 0, 0, .14); }
+  .dl-item-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .dl-item-title { min-width: 0; flex: 1 1 220px; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+  .dl-item-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; color: var(--muted); font-size: 11.5px; }
+  .dl-badge { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line-soft); font-size: 11px; color: var(--muted); }
+  .dl-badge.done { color: #8fe3a1; border-color: rgba(143, 227, 161, .4); }
+  .dl-badge.failed { color: #ff9b9b; border-color: rgba(255, 155, 155, .4); }
+  .dl-badge.cancelled { color: #c7c7c7; }
+  .dl-badge.downloading, .dl-badge.resolving, .dl-badge.queued { color: #9ecbff; border-color: rgba(158, 203, 255, .4); }
+  .dl-progress { height: 6px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+  .dl-progress > span { display: block; height: 100%; background: linear-gradient(90deg, #6bb7ff, #8fe3a1); transition: width .25s ease; }
+  .dl-error { color: #ffb4b4; font-size: 11.5px; overflow-wrap: anywhere; }
+  .dl-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 </style>
 </head>
 <body>
@@ -612,6 +629,7 @@
   <nav class="tabs" aria-label="控制台功能">
     <button class="tab active" data-page="sources" type="button" aria-current="page">音源管理 <span class="tab-count" id="nav-source-count">—</span></button>
     <button class="tab" data-page="evaluate" type="button">音源评测</button>
+    <button class="tab" data-page="downloads" type="button">音乐下载 <span class="tab-count" id="nav-download-count">—</span></button>
     <button class="tab" data-page="accounts" type="button">账号与设置</button>
   </nav>
 
@@ -683,6 +701,27 @@
         <div id="eval-progress"></div>
         <div id="eval-summary" class="eval-summary"></div>
         <div id="eval-results" class="eval-results"><div class="empty">选好歌曲后开始评测，结果会实时显示在这里。</div></div>
+      </div>
+    </section>
+
+    <section class="page" data-page="downloads" aria-label="音乐下载" hidden>
+      <div class="section-title"><h2>音乐下载</h2><p>仅通过当前登录的网易云 / QQ 音乐官方取址下载，音质跟随插件设置；下载在本地控制台进程内完成，可离开本页。</p></div>
+      <div class="panel">
+        <div class="panel-head"><div><h2>下载目录</h2><p>仅支持本机绝对路径；目录不存在时会尝试创建，无法写入会明确报错。</p></div></div>
+        <div class="dl-dir-row">
+          <input type="text" id="download-dir-input" placeholder="例如 C:/Users/.../Music/YesPlayMusic" autocomplete="off" spellcheck="false" aria-label="下载目录">
+          <button class="primary sm" id="btn-download-dir-save" type="button">保存目录</button>
+          <button class="ghost sm" id="btn-download-dir-reset" type="button">恢复默认</button>
+        </div>
+        <div id="download-dir-hint" class="hint">正在读取下载目录…</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <div><h2>下载任务</h2><p>并发上限 2；仅下载当前账号有权完整获取的音频；试听、VIP、付费或地区无版权曲目会明确失败。</p></div>
+          <div class="actions"><button class="ghost sm" id="btn-downloads-clear" type="button">清空已完成</button></div>
+        </div>
+        <div class="alert dl-notice" role="note">仅用于下载你拥有合法权利或平台已授权的内容；VIP/付费/试听曲目不会绕过限制，请勿传播或用于商业用途</div>
+        <div id="downloads-list" class="dl-list"><div class="empty">加载中…</div></div>
       </div>
     </section>
 
@@ -801,7 +840,7 @@ function bindLxDetailsState(root) {
   });
 }
 const CORE_QUALITIES = ['128k', '320k', 'flac'];
-const PAGES = { sources: '音源管理', evaluate: '音源评测', accounts: '账号与设置' };
+const PAGES = { sources: '音源管理', evaluate: '音源评测', downloads: '音乐下载', accounts: '账号与设置' };
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
@@ -895,6 +934,7 @@ function switchPage(page, options = {}) {
     catch (_) { location.hash = next; }
   }
   window.scrollTo(0, 0);
+  if (next === 'downloads') onDownloadsPageShown();
 }
 
 function fmtTime(ts) {
@@ -4741,6 +4781,238 @@ async function openLogTerminal(event) {
 }
 $('#btn-logs')?.addEventListener('click', openLogTerminal);
 $('#btn-diag-terminal')?.addEventListener('click', openLogTerminal);
+
+const dlState = { jobs: [], dir: '', defaultDir: '', dirLoaded: false, dirDirty: false, loading: false, sig: '', timer: null };
+
+function dlFormatBytes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return Math.round(n) + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+}
+
+function dlStatusLabel(status) {
+  return ({ queued: '排队中', resolving: '解析中', downloading: '下载中', done: '已完成', failed: '失败', cancelled: '已取消' })[status] || String(status || '未知');
+}
+
+function dlPlatformLabel(source) {
+  return ({ netease: '网易云', qq: 'QQ 音乐' })[source] || String(source || '');
+}
+
+function updateDownloadDirHint() {
+  const hint = $('#download-dir-hint');
+  if (!hint) return;
+  if (!dlState.dir) { hint.textContent = '尚未读取到下载目录'; return; }
+  hint.textContent = '当前使用：' + dlState.dir + (dlState.defaultDir ? ' · 默认：' + dlState.defaultDir : '');
+}
+
+function dlJobHtml(job) {
+  const active = ['queued', 'resolving', 'downloading'].includes(job.status);
+  const percent = Number.isFinite(Number(job.percent))
+    ? Math.max(0, Math.min(100, Number(job.percent)))
+    : (job.status === 'done' ? 100 : 0);
+  const bytes = Number(job.bytes) || 0;
+  const total = Number(job.total);
+  const sizeText = total > 0 ? dlFormatBytes(bytes) + ' / ' + dlFormatBytes(total) : dlFormatBytes(bytes);
+  const quality = job.quality || job.requestedQuality || '';
+  const meta = [
+    dlPlatformLabel(job.source),
+    quality ? '音质 ' + quality : '',
+    job.format ? String(job.format).toUpperCase() : '',
+    job.bitRate ? Math.round(Number(job.bitRate) / 1000) + ' kbps' : '',
+    sizeText,
+    percent > 0 || job.status === 'downloading' ? Math.round(percent) + '%' : '',
+    job.status === 'failed' && job.reason ? '原因 ' + job.reason : '',
+  ].filter(Boolean).map((item) => '<span>' + esc(item) + '</span>').join('');
+  const title = job.title || job.trackId;
+  const artist = job.artist ? ' — ' + job.artist : '';
+  const action = active
+    ? '<button class="ghost sm" data-dl-act="cancel" data-id="' + esc(job.id) + '" type="button">取消</button>'
+    : ((job.status === 'failed' || job.status === 'cancelled')
+      ? '<button class="ghost sm" data-dl-act="retry" data-id="' + esc(job.id) + '" type="button">重试</button>'
+      : '');
+  return '<div class="dl-item" data-dl-id="' + esc(job.id) + '">' +
+    '<div class="dl-item-head"><div class="dl-item-title">' + esc(title) + esc(artist) + '</div>' +
+    '<span class="dl-badge ' + esc(job.status || '') + '">' + esc(dlStatusLabel(job.status)) + '</span></div>' +
+    '<div class="dl-item-meta">' + meta + '</div>' +
+    '<div class="dl-progress" aria-hidden="true"><span style="width:' + percent.toFixed(1) + '%"></span></div>' +
+    (job.error ? '<div class="dl-error">' + esc(job.error) + '</div>' : '') +
+    (action ? '<div class="dl-actions">' + action + '</div>' : '') +
+    '</div>';
+}
+
+function renderDownloads(force = false) {
+  const list = $('#downloads-list');
+  if (!list) return;
+  const sig = JSON.stringify(dlState.jobs.map((job) => [job.id, job.status, job.bytes, job.total, job.percent, job.title, job.artist, job.quality, job.format, job.error, job.reason]));
+  if (!force && sig === dlState.sig) return;
+  dlState.sig = sig;
+  const active = document.activeElement;
+  const focusAct = active && list.contains(active) && active.dataset ? active.dataset.dlAct : '';
+  const focusId = active && list.contains(active) && active.dataset ? active.dataset.id : '';
+  if (!dlState.jobs.length) {
+    list.innerHTML = '<div class="empty">暂无下载任务。在播放器歌曲右键菜单选择「下载歌曲」即可加入队列。</div>';
+  } else {
+    list.innerHTML = dlState.jobs.map(dlJobHtml).join('');
+  }
+  if (focusAct && focusId) {
+    const button = [...list.querySelectorAll('button[data-dl-act]')].find((el) => el.dataset.dlAct === focusAct && el.dataset.id === focusId);
+    if (button) button.focus();
+  }
+}
+
+function updateDownloadsNavCount() {
+  const el = $('#nav-download-count');
+  if (el) el.textContent = String(dlState.jobs.length);
+}
+
+async function loadDownloadsDir() {
+  try {
+    const data = await api('/api/download-dir');
+    dlState.dir = data.downloadDir || '';
+    dlState.defaultDir = data.defaultDir || dlState.defaultDir || '';
+    dlState.dirLoaded = true;
+    const input = $('#download-dir-input');
+    if (input && !dlState.dirDirty && document.activeElement !== input) input.value = dlState.dir;
+    updateDownloadDirHint();
+  } catch (err) {
+    const hint = $('#download-dir-hint');
+    if (hint) hint.textContent = '读取下载目录失败：' + (err && err.message ? err.message : String(err));
+  }
+}
+
+async function loadDownloads(options = {}) {
+  if (dlState.loading) return;
+  dlState.loading = true;
+  try {
+    const data = await api('/api/downloads');
+    dlState.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+    if (data.downloadDir) dlState.dir = data.downloadDir;
+    if (data.defaultDir) dlState.defaultDir = data.defaultDir;
+    const input = $('#download-dir-input');
+    if (options.forceDir) dlState.dirDirty = false;
+    if (input && !dlState.dirDirty && document.activeElement !== input) input.value = dlState.dir;
+    if (dlState.dir) updateDownloadDirHint();
+    updateDownloadsNavCount();
+    renderDownloads(Boolean(options.force));
+  } catch (err) {
+    if (!dlState.sig) {
+      const list = $('#downloads-list');
+      if (list) list.innerHTML = '<div class="empty">读取下载任务失败：' + esc(err && err.message ? err.message : String(err)) + '</div>';
+    }
+  } finally {
+    dlState.loading = false;
+  }
+}
+
+function onDownloadsPageShown() {
+  if (!dlState.dirLoaded) loadDownloadsDir();
+  loadDownloads({ force: !dlState.sig });
+}
+
+async function saveDownloadDir(dir, successMessage) {
+  const saveBtn = $('#btn-download-dir-save');
+  const resetBtn = $('#btn-download-dir-reset');
+  if (saveBtn) saveBtn.disabled = true;
+  if (resetBtn) resetBtn.disabled = true;
+  try {
+    const data = await api('/api/download-dir', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir }),
+    });
+    dlState.dir = data.downloadDir || dir;
+    dlState.defaultDir = data.defaultDir || dlState.defaultDir || '';
+    dlState.dirLoaded = true;
+    dlState.dirDirty = false;
+    const input = $('#download-dir-input');
+    if (input) input.value = dlState.dir;
+    updateDownloadDirHint();
+    toast((successMessage || '下载目录已保存') + '：' + dlState.dir);
+    await loadDownloads({ force: true });
+  } catch (err) {
+    toast('保存下载目录失败：' + (err && err.message ? err.message : String(err)));
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+    if (resetBtn) resetBtn.disabled = false;
+  }
+}
+
+async function dlAction(act, id) {
+  const path = act === 'cancel' ? '/api/download/cancel' : '/api/download/retry';
+  try {
+    await api(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    });
+    await loadDownloads({ force: true });
+  } catch (err) {
+    toast((act === 'cancel' ? '取消失败：' : '重试失败：') + (err && err.message ? err.message : String(err)));
+  }
+}
+
+document.addEventListener('click', async (event) => {
+  const btn = event.target.closest('button[data-dl-act]');
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    await dlAction(btn.dataset.dlAct, btn.dataset.id);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$('#download-dir-input')?.addEventListener('input', () => { dlState.dirDirty = true; });
+$('#download-dir-input')?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    const input = $('#download-dir-input');
+    if (input && input.value.trim()) saveDownloadDir(input.value.trim(), '下载目录已保存');
+  }
+});
+$('#btn-download-dir-save')?.addEventListener('click', () => {
+  const input = $('#download-dir-input');
+  const value = input ? input.value.trim() : '';
+  if (!value) { toast('下载目录不能为空'); return; }
+  saveDownloadDir(value, '下载目录已保存');
+});
+$('#btn-download-dir-reset')?.addEventListener('click', async () => {
+  let target = dlState.defaultDir;
+  if (!target) {
+    try { target = (await api('/api/download-dir')).defaultDir || ''; } catch (err) { toast('读取默认目录失败：' + (err && err.message ? err.message : String(err))); return; }
+  }
+  if (!target) { toast('未读取到默认下载目录'); return; }
+  saveDownloadDir(target, '已恢复默认下载目录');
+});
+$('#btn-downloads-clear')?.addEventListener('click', async () => {
+  if (!confirm('清空已完成的下载任务记录？正在进行的任务不会受影响。')) return;
+  const btn = $('#btn-downloads-clear');
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/download/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    toast('已清空 ' + (Number(data && data.cleared) || 0) + ' 个已结束任务');
+    await loadDownloads({ force: true });
+  } catch (err) {
+    toast('清空失败：' + (err && err.message ? err.message : String(err)));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+dlState.timer = setInterval(() => {
+  if (currentPage !== 'downloads') return;
+  if (document.visibilityState === 'hidden') return;
+  loadDownloads();
+}, 1500);
+loadDownloadsDir();
+loadDownloads({ force: true });
 
 $('#btn-refresh')?.addEventListener('click', refreshNow);
 $('#btn-eval-search')?.addEventListener('click', searchEvaluation);
