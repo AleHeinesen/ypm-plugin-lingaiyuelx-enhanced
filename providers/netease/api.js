@@ -1349,8 +1349,9 @@ function matchTranslation(list, start, end) {
 }
 
 // 把 yrc 转成宿主优先读取的 lines[].words；没有逐字标签的行走行级降级。
-function parseYrc(yrc, translationLrc = "") {
+function parseYrc(yrc, translationLrc = "", romajiLrc = "") {
   const translation = parseLrcLines(translationLrc);
+  const romajiLines = parseLrcLines(romajiLrc);
   const lines = [];
   const byStart = new Map();
   for (const raw of String(yrc || "").split("\n")) {
@@ -1377,6 +1378,8 @@ function parseYrc(yrc, translationLrc = "") {
     const line = { start, end, text: body };
     const translated = matchTranslation(translation, start, end);
     if (translated) line.translation = translated;
+    const romanized = matchTranslation(romajiLines, start, end);
+    if (romanized) line.romaji = romanized;
     if (words.length) line.words = words;
     // 同一起点的多段合并，避免宿主在同一时刻反复跳行。
     const existing = byStart.get(start);
@@ -1399,8 +1402,10 @@ export async function lyrics({ id: value }) {
   const j = await api("/api/song/lyric", { id: songId, tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
   let lrc = j.lrc?.lyric || "";
   let translation = j.tlyric?.lyric || "";
+  // 网易云 /api/song/lyric 在 rv:-1 时直接返回 romalrc，不需要再请求 /lyric/new。
+  let romaji = lyricText(j.romalrc);
   // yrc 带逐字时间；取不到就只交行级 lrc，由宿主退回逐行滚动。
-  let lines = parseYrc(lyricText(j.yrc), translation);
+  let lines = parseYrc(lyricText(j.yrc), translation, romaji);
   // 云盘歌曲没有在线歌词时，读取上传文件内嵌的歌词；普通曲库文件不带歌词。
   const account = hasSession() ? credGet('p:netease:account') : null;
   if (missingOnlineLyrics(lrc, j) && account?.id) {
@@ -1410,6 +1415,7 @@ export async function lyrics({ id: value }) {
       if (embedded.trim()) {
         lrc = embedded;
         translation = lyricText(cloud.tlyric);
+        romaji = lyricText(cloud.romalrc);
         // 内嵌歌词通常没有逐字信息，换源后不能沿用上一首的 words。
         lines = undefined;
       }
@@ -1418,6 +1424,7 @@ export async function lyrics({ id: value }) {
   const setting = typeof getHost().setting === "function" ? getHost().setting("hideLyricTranslation") : false;
   const hideTranslation = setting === true || setting === "true" || setting === 1 || setting === "1";
   const result = { lrc, translation: hideTranslation ? "" : translation };
+  if (romaji) result.romaji = romaji;
   if (lines) {
     result.lines = hideTranslation ? lines.map(({ translation: _, ...rest }) => rest) : lines;
   }
