@@ -14,6 +14,8 @@ export const DOWNLOAD_CONCURRENCY = 2;
 export const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 export const MAX_REDIRECTS = 5;
 export const MAX_TASK_HISTORY = 200;
+export const MAX_PENDING_TASKS = 50;
+export const PART_SUFFIX = '.ypm-part';
 export const DOWNLOAD_QUALITY_MODES = Object.freeze(['auto_best', 'master', 'hires', 'lossless', 'high', 'standard']);
 export const DOWNLOAD_UA = 'Mozilla/5.0 (compatible; YPM-Multisource-Downloader/1.0)';
 
@@ -37,6 +39,7 @@ function downloadError(code, message, extra = {}) {
 function classifyErrorReason(code, message = '') {
   const text = String(message || '');
   if (code === 'cancelled') return 'cancelled';
+  if (code === 'queue_full') return 'queue';
   if (code === 'signIn' || /请先.*登录|未登录|需要登录/.test(text)) return 'auth';
   if (code === 'trial' || /试听片段/.test(text)) return 'trial';
   if (code === 'unavailable' || /会员|付费|购买|无版权|地区/.test(text)) return 'entitlement';
@@ -92,6 +95,12 @@ export function mapFsError(err, prefix = '') {
   return downloadError('fs_error', label + (err && err.message ? String(err.message) : '文件操作失败'), { reason: 'filesystem', cause: err });
 }
 
+function samePath(a, b) {
+  const left = path.normalize(String(a));
+  const right = path.normalize(String(b));
+  return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
 export async function ensureDownloadDir(rawDir, fsOps = fs) {
   const dir = validateDownloadDirInput(rawDir);
   let stat = null;
@@ -110,6 +119,21 @@ export async function ensureDownloadDir(rawDir, fsOps = fs) {
       await fsOps.mkdir(dir, { recursive: true });
     } catch (e) {
       throw downloadError('dir_unwritable', '无法创建下载目录：' + (e && e.code ? e.code : (e && e.message) || dir), { reason: 'directory', cause: e });
+    }
+  }
+  // 校验 realpath：拒绝下载目录本身是符号链接/联接点而指向其它位置（父目录的常规符号链接如 macOS /var 允许）。
+  if (typeof fsOps.realpath === 'function') {
+    let realDir;
+    let expectedDir;
+    try {
+      realDir = await fsOps.realpath(dir);
+      const parentReal = await fsOps.realpath(path.dirname(dir));
+      expectedDir = path.join(parentReal, path.basename(dir));
+    } catch (e) {
+      throw downloadError('dir_unwritable', '无法解析下载目录的真实路径：' + (e && e.code ? e.code : (e && e.message) || dir), { reason: 'directory', cause: e });
+    }
+    if (!samePath(realDir, expectedDir)) {
+      throw downloadError('dir_unwritable', '下载目录不能是符号链接或指向其它位置：' + dir, { reason: 'directory' });
     }
   }
   const probePath = resolveOutputPath(dir, `.ypm-write-test-${process.pid}-${randomBytes(4).toString('hex')}`);
@@ -137,7 +161,8 @@ export async function cleanupPartFiles(rawDir, fsOps = fs) {
   let removed = 0;
   for (const entry of names) {
     const name = typeof entry === 'string' ? entry : entry && entry.name;
-    if (!name || !String(name).endsWith('.part')) continue;
+    // 只清理本插件创建的 .ypm-part 临时文件，绝不触碰其它程序的 *.part 文件。
+    if (typeof name !== 'string' || !name.endsWith(PART_SUFFIX) || name.length <= PART_SUFFIX.length) continue;
     try {
       await fsOps.unlink(path.join(dir, String(name)));
       removed += 1;
@@ -237,7 +262,7 @@ export function validateDownloadRequest(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw downloadError('invalid_request', '请求体必须是 JSON 对象', { reason: 'input' });
   }
-  const allowed = new Set(['source', 'trackId', 'quality', 'dir']);
+  const allowed = new Set(['source', 'trackId', 'quality']);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) throw downloadError('invalid_request', '未知请求字段：' + key, { reason: 'input' });
   }
@@ -259,11 +284,7 @@ export function validateDownloadRequest(input) {
     }
     quality = input.quality;
   }
-  let dir = null;
-  if (input.dir !== undefined && input.dir !== null) {
-    dir = validateDownloadDirInput(input.dir);
-  }
-  return { source, trackId, quality, dir };
+  return { source, trackId, quality };
 }
 
 export function isOfficialCdnHost(source, hostname) {
@@ -430,8 +451,8 @@ async function defaultResolveOfficial({ source, trackId, quality, deadline }) {
   if (!api || typeof api.stream !== 'function') {
     throw downloadError('unsupported_source', '该音源不支持下载', { reason: 'unsupported' });
   }
-  // 仅调用官方 provider 的 stream()，在账号权限范围内取址；不经过 index.js 的 fallback 链。
-  return api.stream({ id: trackId, quality, deadline });
+  // 仅调用官方 provider 的 stream()，在账号权限范围内取址；下载必须先登录，不经过 index.js 的 fallback 链。
+  return api.stream({ id: trackId, quality, deadline, requireAuth: true });
 }
 
 async function defaultResolveDetail({ source, trackId, deadline }) {
@@ -461,6 +482,8 @@ class DownloadManager {
     this.totalTimeoutMs = Number.isFinite(options.totalTimeoutMs) ? options.totalTimeoutMs : 15 * 60 * 1000;
     this.retryDelayMs = Number.isFinite(options.retryDelayMs) ? Math.max(0, options.retryDelayMs) : 600;
     this.maxHistory = Number.isInteger(options.maxHistory) && options.maxHistory > 0 ? options.maxHistory : MAX_TASK_HISTORY;
+    const maxPendingTasks = Number(options.maxPendingTasks);
+    this.maxPendingTasks = Number.isInteger(maxPendingTasks) && maxPendingTasks > 0 ? maxPendingTasks : MAX_PENDING_TASKS;
     this.getSettings = typeof options.getSettings === 'function' ? options.getSettings : () => ({});
     this.resolveOfficial = typeof options.resolveOfficial === 'function' ? options.resolveOfficial : defaultResolveOfficial;
     this.resolveDetail = typeof options.resolveDetail === 'function' ? options.resolveDetail : defaultResolveDetail;
@@ -507,10 +530,10 @@ class DownloadManager {
     const dir = this.getDownloadDir();
     try {
       const removed = await cleanupPartFiles(dir, this.fs);
-      if (removed > 0) this.logger.info('[download] 启动清理残留 .part 文件 ' + removed + ' 个');
+      if (removed > 0) this.logger.info('[download] 启动清理残留 .ypm-part 临时文件 ' + removed + ' 个');
       return removed;
     } catch (e) {
-      this.logger.warn('[download] 启动清理残留 .part 失败：' + (e && e.code ? e.code : 'error'));
+      this.logger.warn('[download] 启动清理残留 .ypm-part 临时文件失败：' + (e && e.code ? e.code : 'error'));
       return 0;
     }
   }
@@ -617,7 +640,7 @@ class DownloadManager {
   async enqueue(input) {
     const parsed = validateDownloadRequest(input);
     const requestedQuality = parsed.quality || this.currentQuality(parsed.source);
-    const dir = parsed.dir || this.getDownloadDir();
+    const dir = this.getDownloadDir();
     const duplicate = this.jobs.find((job) => (
       job.source === parsed.source
       && job.trackId === parsed.trackId
@@ -626,30 +649,46 @@ class DownloadManager {
     ));
     if (duplicate) return { job: this.snapshot(duplicate), duplicate: true };
 
-    let ensuredDir;
-    try {
-      ensuredDir = await ensureDownloadDir(dir, this.fs);
-    } catch (e) {
-      if (e && e.downloadError) throw e;
-      throw downloadError('dir_unwritable', '下载目录不可用：' + ((e && e.message) || '未知错误'), { reason: 'directory', cause: e });
+    const pendingCount = this.jobs.reduce((count, job) => count + (TERMINAL_STATES.has(job.status) ? 0 : 1), 0)
+      + (this.pendingReservations || 0);
+    if (pendingCount >= this.maxPendingTasks) {
+      throw downloadError(
+        'queue_full',
+        '下载队列已满（最多 ' + this.maxPendingTasks + ' 个未完成任务），请等待现有任务完成或取消后再试',
+        { status: 429, reason: 'queue' },
+      );
     }
-    // 等待目录探测期间可能有同任务入队，再次去重。
-    const duplicateLater = this.jobs.find((job) => (
-      job.source === parsed.source
-      && job.trackId === parsed.trackId
-      && job.requestedQuality === requestedQuality
-      && !TERMINAL_STATES.has(job.status)
-    ));
-    if (duplicateLater) return { job: this.snapshot(duplicateLater), duplicate: true };
 
-    const job = this._newJobRecord({ ...parsed, requestedQuality, dir: ensuredDir });
-    this.jobs.push(job);
-    this.byId.set(job.id, job);
-    this._pruneHistory();
-    this.queue.push(job.id);
-    this.logger.info('[download] 已加入队列 ' + job.source + ':' + job.trackId + '（音质 ' + requestedQuality + '）');
-    this._pump();
-    return { job: this.snapshot(job), duplicate: false };
+    // 先占住名额再等待目录写探测，避免并发入队绕过上限或重复做写探测。
+    this.pendingReservations = (this.pendingReservations || 0) + 1;
+    try {
+      let ensuredDir;
+      try {
+        ensuredDir = await ensureDownloadDir(dir, this.fs);
+      } catch (e) {
+        if (e && e.downloadError) throw e;
+        throw downloadError('dir_unwritable', '下载目录不可用：' + ((e && e.message) || '未知错误'), { reason: 'directory', cause: e });
+      }
+      // 等待目录探测期间可能有同任务入队，再次去重。
+      const duplicateLater = this.jobs.find((job) => (
+        job.source === parsed.source
+        && job.trackId === parsed.trackId
+        && job.requestedQuality === requestedQuality
+        && !TERMINAL_STATES.has(job.status)
+      ));
+      if (duplicateLater) return { job: this.snapshot(duplicateLater), duplicate: true };
+
+      const job = this._newJobRecord({ ...parsed, requestedQuality, dir: ensuredDir });
+      this.jobs.push(job);
+      this.byId.set(job.id, job);
+      this._pruneHistory();
+      this.queue.push(job.id);
+      this.logger.info('[download] 已加入队列 ' + job.source + ':' + job.trackId + '（音质 ' + requestedQuality + '）');
+      this._pump();
+      return { job: this.snapshot(job), duplicate: false };
+    } finally {
+      this.pendingReservations = Math.max(0, (this.pendingReservations || 1) - 1);
+    }
   }
 
   _pruneHistory() {
@@ -1038,7 +1077,7 @@ class DownloadManager {
       const fileName = `${cleanBase}${suffix}${ext}`;
       const finalPath = resolveOutputPath(resolvedDir, fileName);
       if (await this._pathExists(finalPath)) continue;
-      const partPath = resolveOutputPath(resolvedDir, fileName + '.part');
+      const partPath = resolveOutputPath(resolvedDir, fileName + PART_SUFFIX);
       let handle;
       try {
         handle = await this.fs.open(partPath, 'wx');
@@ -1086,6 +1125,53 @@ class DownloadManager {
         }
       }
     }
+  }
+
+  async _publishPart(job, baseName, ext) {
+    const dir = validateDownloadDirInput(job.dir);
+    const cleanBase = String(baseName || 'track').trim() || 'track';
+    const partPath = job.partPath;
+    for (let index = 0; index < 1000; index += 1) {
+      const suffix = index === 0 ? '' : ` (${index})`;
+      const fileName = `${cleanBase}${suffix}${ext}`;
+      const finalPath = resolveOutputPath(dir, fileName);
+      // 优先用硬链接原子独占发布：目标已存在（含符号链接/目录）时内核返回 EEXIST，绝不覆盖。
+      if (typeof this.fs.link === 'function') {
+        try {
+          await this.fs.link(partPath, finalPath);
+          try {
+            await this.fs.unlink(partPath);
+          } catch (e) {
+            if (!e || e.code !== 'ENOENT') this.logger.warn('[download] 清理临时文件失败：' + ((e && e.code) || 'error'));
+          }
+          return { fileName, finalPath };
+        } catch (e) {
+          if (e && e.code === 'EEXIST') continue;
+          if (!e || !['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) {
+            throw mapFsError(e, '保存下载文件失败：');
+          }
+        }
+      }
+      // 回退：先用 'wx' 原子独占占位，再 rename 替换自己的占位；目标已存在时继续下一个同名后缀。
+      let placeholder;
+      try {
+        placeholder = await this.fs.open(finalPath, 'wx');
+      } catch (e) {
+        if (e && e.code === 'EEXIST') continue;
+        throw mapFsError(e, '保存下载文件失败：');
+      }
+      try {
+        await placeholder.close();
+      } catch { /* 占位句柄关闭失败不影响后续 rename */ }
+      try {
+        await this.fs.rename(partPath, finalPath);
+      } catch (e) {
+        try { await this.fs.unlink(finalPath); } catch { /* ignore */ }
+        throw mapFsError(e, '保存下载文件失败：');
+      }
+      return { fileName, finalPath };
+    }
+    throw downloadError('fs_error', '同名文件过多，无法生成安全文件名', { reason: 'filesystem' });
   }
 
   async _downloadAttempt(job, resolved, controller) {
@@ -1193,14 +1279,9 @@ class DownloadManager {
       if (handle) {
         try { await handle.close(); } catch (e) { throw mapFsError(e, '关闭下载文件失败：'); }
       }
-      if (await this._pathExists(job.finalPath)) {
-        throw downloadError('fs_error', '同名目标文件已存在，为避免覆盖已取消本次写入', { reason: 'filesystem' });
-      }
-      try {
-        await this.fs.rename(job.partPath, job.finalPath);
-      } catch (e) {
-        throw mapFsError(e, '保存下载文件失败：');
-      }
+      const published = await this._publishPart(job, baseName, ext);
+      job.fileName = published.fileName;
+      job.finalPath = published.finalPath;
       job.partPath = null;
       job.finalPath = null;
       job.total = total || bytes;

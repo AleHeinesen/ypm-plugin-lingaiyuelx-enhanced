@@ -42,7 +42,7 @@ function mockProvider(source) {
     + `export function accounts_() { return []; }\n`
     + `export async function detail(id) { return { title: '测试歌曲' + id, artist: '测试歌手', duration: 180 }; }\n`
     + `export async function stream({ id, quality }) {\n`
-    + `  if (String(id) === '999999') return new Promise(() => {});\n`
+    + `  if (String(id).startsWith('9')) return new Promise(() => {});\n`
     + `  if (quality === 'standard') {\n`
     + `    const e = new Error('此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲');\n`
     + `    e.code = 'unavailable';\n`
@@ -215,6 +215,7 @@ test('下载任务创建/查询/取消/重试/清空与严格输入校验', asyn
     { source: 'qq', trackId: '../x' },
     { source: 'netease', trackId: '1', quality: 'ultra' },
     { source: 'netease', trackId: '1', dir: 'relative' },
+    { source: 'netease', trackId: '1', dir: srv.dlDir },
     { source: 'netease', trackId: '1', evil: true },
     [],
   ]) {
@@ -332,4 +333,24 @@ test('下载任务创建/查询/取消/重试/清空与严格输入校验', asyn
     body: { dir: path.join(srv.tmpRoot, 'x'.repeat(260)) },
   });
   assert.ok([400, 500].includes(badDir.status));
+});
+
+
+test('队列上限 50：第 51 个未完成任务返回 429 且不执行目录写探测', async (t) => {
+  const srv = await startConsole(t);
+  const headers = jsonHeaders(srv.port);
+  for (let i = 0; i < 50; i += 1) {
+    const res = await rawRequest(srv.port, {
+      method: 'POST', path: '/api/download', headers, body: { source: 'netease', trackId: String(910000 + i) },
+    });
+    assert.equal(res.status, 200, 'create ' + i + ': ' + res.text);
+  }
+  const overflow = await rawRequest(srv.port, {
+    method: 'POST', path: '/api/download', headers, body: { source: 'netease', trackId: '910050' },
+  });
+  assert.equal(overflow.status, 429);
+  assert.match(overflow.json.error, /队列已满/);
+  const state = await rawRequest(srv.port, { path: '/api/downloads', headers });
+  assert.equal(state.status, 200);
+  assert.equal(state.json.jobs.filter((j) => !['done', 'failed', 'cancelled'].includes(j.status)).length, 50);
 });

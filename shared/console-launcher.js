@@ -69,6 +69,27 @@ function notifyLaunchFailure(message) {
   return false;
 }
 
+function resetConsoleProcess(proc) {
+  if (consoleProc !== proc) return;
+  consoleProc = null;
+  consoleTried = false;
+  setConsoleAlive(false);
+  console.warn("[console] 控制台进程已退出，下次操作将尝试重新拉起");
+}
+
+function watchConsoleProcess(proc) {
+  if (!proc) return;
+  const onExit = () => resetConsoleProcess(proc);
+  try {
+    if (typeof proc.once === "function") {
+      proc.once("exit", onExit);
+      proc.once("close", onExit);
+    } else if (typeof proc.on === "function") {
+      proc.on("exit", onExit);
+    }
+  } catch (_) { /* 老宿主返回的进程对象可能没有事件接口 */ }
+}
+
 function launch(options = {}) {
   const notify = options.notify !== false;
   if (consoleTried) return false;
@@ -99,6 +120,7 @@ function launch(options = {}) {
   for (const bin of candidates) {
     try {
       consoleProc = host.spawn(bin, args);
+      watchConsoleProcess(consoleProc);
       setConsoleAlive(true);
       console.warn("[console] 已启动管理控制台 http://127.0.0.1:" + CONSOLE_PORT + "（" + bin + "）");
       return true;
@@ -128,6 +150,10 @@ export async function ensureConsoleRunning(options = {}) {
     return { ok: true };
   }
   setConsoleAlive(false);
+  if (consoleProc && (consoleProc.exitCode != null || consoleProc.killed)) {
+    consoleProc = null;
+    consoleTried = false;
+  }
   let attempted = Boolean(consoleProc);
   if (!consoleTried) attempted = launch({ notify: false }) || attempted;
   if (!attempted) return { ok: false, message: CONSOLE_LAUNCH_FAILURE_MESSAGE };
@@ -149,6 +175,7 @@ export function shutdownConsole() {
     try { consoleProc.kill(); } catch (_) { /* 已结束 */ }
   }
   consoleProc = null;
+  consoleTried = false;
 }
 
 export function consoleStatus() {

@@ -11,6 +11,7 @@ let qqRequests = [];
 let neteaseResponse = null;
 let qqVkeyResponse = null;
 let qqProbeResponse = null;
+let fetchCalls = 0;
 
 globalThis.host = {
   __console: true,
@@ -257,4 +258,21 @@ test('qq.stream 显式 quality 仍拒绝试听/不完整曲目', async () => {
     () => qq.stream({ id: 'midPreview', quality: 'high', credential: { uin: '1', musickey: 'key' } }),
     (err) => err.code === 'unavailable',
   );
+});
+
+test('下载取址 requireAuth 未登录时返回 signIn，且零网络请求', async () => {
+  storage.clear();
+  neteaseRequests = [];
+  qqRequests = [];
+  fetchCalls = 0;
+  await assert.rejects(
+    () => netease.stream({ id: '123460', quality: 'high', requireAuth: true }),
+    (err) => err.code === 'signIn' && /请先登录网易云音乐后再下载/.test(err.message),
+  );
+  assert.equal(fetchCalls, 0, '网易云未登录下载拒绝不得发起取址请求');
+  await assert.rejects(
+    () => qq.stream({ id: 'midNoAuth', quality: 'high', requireAuth: true }),
+    (err) => err.code === 'signIn' && /请先登录 QQ 音乐后再下载/.test(err.message),
+  );
+  assert.equal(fetchCalls, 0, 'QQ 未登录下载拒绝不得发起取址请求');
 });

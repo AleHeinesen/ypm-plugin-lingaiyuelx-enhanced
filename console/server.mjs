@@ -724,6 +724,9 @@ async function handleDownloadRoutes(req, res, url) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       throw new HttpError(400, '请求体必须是 JSON 对象');
     }
+    for (const key of Object.keys(body)) {
+      throw new HttpError(400, '未知请求字段：' + key);
+    }
     const result = downloadManager.clear();
     return json(res, 200, { ok: true, cleared: result.cleared, ...downloadManager.state() }), true;
   }

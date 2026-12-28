@@ -128,8 +128,8 @@ test('音频格式检测与请求参数严格校验', () => {
   assert.equal(normalizeAudioFormat('audio/mpeg; charset=binary'), 'mp3');
   assert.equal(normalizeAudioFormat('audio/flac'), 'flac');
 
-  assert.deepEqual(validateDownloadRequest({ source: 'netease', trackId: '123', quality: 'high', dir: ROOT }), {
-    source: 'netease', trackId: '123', quality: 'high', dir: path.resolve(ROOT),
+  assert.deepEqual(validateDownloadRequest({ source: 'netease', trackId: '123', quality: 'high' }), {
+    source: 'netease', trackId: '123', quality: 'high',
   });
   assert.equal(validateDownloadRequest({ source: 'qq', trackId: 'mid_abc-1' }).source, 'qq');
   assert.throws(() => validateDownloadRequest({ source: 'kugou', trackId: '1' }), (e) => e.code === 'unsupported_source' && e.status === 400);
@@ -138,7 +138,8 @@ test('音频格式检测与请求参数严格校验', () => {
   assert.throws(() => validateDownloadRequest({ source: 'qq', trackId: 'a/b' }), (e) => e.code === 'invalid_track');
   assert.throws(() => validateDownloadRequest({ source: 'netease', trackId: '1', quality: 'bogus' }), (e) => e.code === 'invalid_quality');
   assert.throws(() => validateDownloadRequest({ source: 'netease', trackId: '1', url: 'https://evil.test/a' }), (e) => e.code === 'invalid_request');
-  assert.throws(() => validateDownloadRequest({ source: 'netease', trackId: '1', dir: 'relative' }), (e) => e.code === 'invalid_dir');
+  assert.throws(() => validateDownloadRequest({ source: 'netease', trackId: '1', dir: 'relative' }), (e) => e.code === 'invalid_request' && e.status === 400);
+  assert.throws(() => validateDownloadRequest({ source: 'netease', trackId: '1', dir: ROOT }), (e) => e.code === 'invalid_request' && e.status === 400);
   assert.throws(() => validateDownloadRequest(null), (e) => e.code === 'invalid_request');
 
   assert.equal(isOfficialCdnHost('netease', 'm10.music.126.net'), true);
@@ -150,7 +151,7 @@ test('音频格式检测与请求参数严格校验', () => {
   assert.equal(isOfficialCdnHost('kugou', 'music.126.net'), false);
 });
 
-test('目录不存在可创建，文件占位/相对路径报错，启动清理残留 .part', async () => {
+test('目录不存在可创建，文件占位/相对路径报错，只清理本插件 .ypm-part 残留', async () => {
   const base = await tempDir('dir');
   const created = path.join(base, 'new', 'nested');
   assert.equal(await ensureDownloadDir(created), path.resolve(created));
@@ -161,10 +162,12 @@ test('目录不存在可创建，文件占位/相对路径报错，启动清理�
   await assert.rejects(() => ensureDownloadDir(filePath), (e) => e.code === 'dir_unwritable');
   await assert.rejects(() => ensureDownloadDir('relative/dir'), (e) => e.code === 'invalid_dir');
 
-  await fs.writeFile(path.join(created, 'a.flac.part'), 'partial');
+  await fs.writeFile(path.join(created, 'a.flac.part'), 'other-program');
+  await fs.writeFile(path.join(created, 'firefox.part'), 'other-program');
+  await fs.writeFile(path.join(created, 'stale.flac.ypm-part'), 'partial');
   await fs.writeFile(path.join(created, 'keep.flac'), 'done');
   assert.equal(await cleanupPartFiles(created), 1);
-  assert.deepEqual(await fs.readdir(created), ['keep.flac']);
+  assert.deepEqual((await fs.readdir(created)).sort(), ['a.flac.part', 'firefox.part', 'keep.flac']);
 
   assert.match(mapFsError({ code: 'ENOSPC' }).message, /磁盘空间不足/);
   assert.match(mapFsError({ code: 'EACCES' }).message, /权限/);
@@ -233,7 +236,7 @@ test('队列并发上限 2、FIFO、去重与最终落盘', async () => {
     const filePath = path.join(dir, job.fileName);
     assert.deepEqual(await fs.readFile(filePath), FLAC);
   }
-  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.part')).length, 0);
+  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.ypm-part')).length, 0);
 });
 
 test('取消排队/下载中任务会中止请求并清理 .part；手动重试可恢复', async () => {
@@ -275,7 +278,7 @@ test('取消排队/下载中任务会中止请求并清理 .part；手动重试�
   await manager.cancel(second.job.id);
   await waitIdle(manager);
   assert.equal(attempts, 2, '被取消的 queued 任务不应取址/下载');
-  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.part')).length, 0);
+  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.ypm-part')).length, 0);
 
   // 失败后手动重试
   const dir2 = await tempDir('retry-manual');
@@ -300,7 +303,7 @@ test('取消排队/下载中任务会中止请求并清理 .part；手动重试�
   const doneJob = await m2.waitForJob(failed.job.id);
   assert.equal(doneJob.status, 'done');
   assert.equal(doneJob.retries, 0);
-  assert.equal((await fs.readdir(dir2)).filter((n) => n.endsWith('.part')).length, 0);
+  assert.equal((await fs.readdir(dir2)).filter((n) => n.endsWith('.ypm-part')).length, 0);
 });
 
 test('流式进度、原子写盘与同名文件去重', async () => {
@@ -340,7 +343,7 @@ test('流式进度、原子写盘与同名文件去重', async () => {
   const partial = manager.get(job.id);
   assert.equal(partial.total, FLAC.length);
   assert.ok(partial.percent > 0 && partial.percent < 100);
-  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.part')).length, 1);
+  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.ypm-part')).length, 1);
   releaseSecond();
   const done = await manager.waitForJob(job.id);
   assert.equal(done.status, 'done');
@@ -358,7 +361,7 @@ test('流式进度、原子写盘与同名文件去重', async () => {
   const done2 = await m2.waitForJob(second.job.id);
   assert.equal(done2.status, 'done');
   assert.equal(done2.fileName, '同名歌手 - 同名歌曲 (1).flac');
-  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.part')).length, 0);
+  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.ypm-part')).length, 0);
 });
 
 test('试听/VIP/非官方域名/私网/重定向/错误页面/超大/格式不匹配均明确失败且不写文件', async () => {
@@ -526,7 +529,7 @@ test('网络/5xx 有限重试，403 等不重试', async () => {
   assert.equal(resolves, 2);
   assert.equal(done.errorCode, 'http_503');
   assert.equal(done.reason, 'http');
-  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.part')).length, 0);
+  assert.equal((await fs.readdir(dir)).filter((n) => n.endsWith('.ypm-part')).length, 0);
 });
 
 test('磁盘空间不足映射为 filesystem 明确错误', async () => {
@@ -549,18 +552,96 @@ test('磁盘空间不足映射为 filesystem 明确错误', async () => {
   assert.match(done.error, /磁盘空间不足/);
 });
 
-test('启动清理残留 .part，日志不含签名 URL', async () => {
+test('启动清理残留 .ypm-part 且保留无关 .part，日志不含签名 URL', async () => {
   const dir = await tempDir('startup');
-  await fs.writeFile(path.join(dir, 'stale.flac.part'), 'x');
+  await fs.writeFile(path.join(dir, 'stale.flac.ypm-part'), 'x');
+  await fs.writeFile(path.join(dir, 'firefox.part'), 'keep');
   const { manager, logs } = makeManager(dir, {
     resolveOfficial: async () => ({ url: 'https://m10.music.126.net/a.flac?sign=TOP_SECRET_TOKEN', type: 'flac' }),
     fetchImpl: async (url) => makeResponse(FLAC, { url }),
   });
   const removed = await manager.init();
   assert.equal(removed, 1);
-  assert.deepEqual(await fs.readdir(dir), []);
+  assert.deepEqual(await fs.readdir(dir), ['firefox.part']);
   const { job } = await manager.enqueue({ source: 'netease', trackId: '801' });
   const done = await manager.waitForJob(job.id);
   assert.equal(done.status, 'done');
   assert.equal(logs.some((line) => line.includes('TOP_SECRET_TOKEN')), false, '日志不应记录签名 URL');
+});
+
+test('未完成任务数达到上限时拒绝新任务（429），不执行目录写探测', async () => {
+  const dir = await tempDir('queue-limit');
+  let probes = 0;
+  const fsOps = {
+    stat: fs.stat.bind(fs),
+    mkdir: fs.mkdir.bind(fs),
+    realpath: fs.realpath.bind(fs),
+    readdir: fs.readdir.bind(fs),
+    unlink: fs.unlink.bind(fs),
+    rename: fs.rename.bind(fs),
+    open: fs.open.bind(fs),
+    link: fs.link.bind(fs),
+    writeFile: async (...args) => { probes += 1; return fs.writeFile(...args); },
+  };
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const { manager } = makeManager(dir, {
+    fs: fsOps,
+    maxPendingTasks: 1,
+    resolveOfficial: async () => {
+      await gate;
+      return { url: 'https://m10.music.126.net/limit.flac', type: 'flac' };
+    },
+  });
+  const first = await manager.enqueue({ source: 'netease', trackId: '901' });
+  assert.equal(first.duplicate, false);
+  const probesAfterFirst = probes;
+  await assert.rejects(
+    () => manager.enqueue({ source: 'netease', trackId: '902' }),
+    (e) => e.code === 'queue_full' && e.status === 429 && /队列已满/.test(e.message),
+  );
+  assert.equal(probes, probesAfterFirst, '队列满时不得再写目录探测文件');
+  release();
+  await manager.waitForIdle();
+});
+
+
+test('下载目录拒绝符号链接/联接点，最终发布不覆盖已存在文件或符号链接', async () => {
+  const base = await tempDir('symlink');
+  const realTarget = path.join(base, 'real-target');
+  await fs.mkdir(realTarget);
+  const linkDir = path.join(base, 'linked-dir');
+  let dirLinkSupported = false;
+  try {
+    await fs.symlink(realTarget, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+    dirLinkSupported = true;
+  } catch { /* Windows 无权限时跳过符号链接目录断言 */ }
+  if (dirLinkSupported) {
+    await assert.rejects(() => ensureDownloadDir(linkDir), (e) => e.code === 'dir_unwritable');
+  }
+
+  for (const useLink of [true, false]) {
+    const dir = await tempDir(useLink ? 'publish-link' : 'publish-file');
+    const victim = path.join(base, 'victim-' + useLink + '.flac');
+    await fs.writeFile(victim, 'VICTIM-CONTENT');
+    const existing = path.join(dir, '测试歌手 - 测试歌曲.flac');
+    let linked = false;
+    if (useLink) {
+      try { await fs.symlink(victim, existing); linked = true; } catch { /* 无权限时按普通文件验证 */ }
+    }
+    if (!linked) await fs.writeFile(existing, 'EXISTING-CONTENT');
+    const { manager } = makeManager(dir, { maxRetries: 0 });
+    const { job } = await manager.enqueue({ source: 'netease', trackId: useLink ? '771' : '772' });
+    const done = await manager.waitForJob(job.id);
+    assert.equal(done.status, 'done');
+    assert.equal(done.fileName, '测试歌手 - 测试歌曲 (1).flac');
+    assert.equal(await fs.readFile(victim, 'utf8'), 'VICTIM-CONTENT');
+    assert.deepEqual(await fs.readFile(path.join(dir, done.fileName)), FLAC);
+    if (linked) {
+      assert.equal((await fs.lstat(existing)).isSymbolicLink(), true, '符号链接目标不得被替换');
+      assert.equal(await fs.readFile(existing, 'utf8'), 'VICTIM-CONTENT');
+    } else {
+      assert.equal(await fs.readFile(existing, 'utf8'), 'EXISTING-CONTENT');
+    }
+  }
 });

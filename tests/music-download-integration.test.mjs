@@ -86,6 +86,8 @@ await runCase('trackMenu 仅为有效网易云/QQ 曲目添加下载歌曲', () 
     return (Array.isArray(result) ? result : (result?.items || [])).map((item) => item.id);
   };
   assert.ok(menuItems({ id: 'netease:123456' }).includes('download-song'));
+  assert.ok(menuItems({ id: 'netease:' + '1'.repeat(32) }).includes('download-song'));
+  assert.ok(!menuItems({ id: 'netease:' + '1'.repeat(33) }).includes('download-song'), '超长网易云 ID 不应展示下载菜单');
   assert.ok(menuItems({ id: 'qq:abc_123-XYZ' }).includes('download-song'));
   assert.ok(!menuItems({ id: 'kugou:123456' }).includes('download-song'));
   assert.ok(!menuItems({ id: 'netease:abc' }).includes('download-song'));
@@ -131,6 +133,7 @@ test('9 个 locale 键集合一致且包含下载所需文案', () => {
   assert.equal(files.length, 9);
   const maps = files.map((name) => JSON.parse(readFileSync(path.join(dir, name), 'utf8')));
   const baseKeys = Object.keys(maps[0]).sort();
+  assert.equal(baseKeys.length, 319, '9 个 locale 应保留 PR #35 的 312 个 key 并追加 7 个下载 key');
   for (const [index, map] of maps.entries()) {
     assert.deepEqual(Object.keys(map).sort(), baseKeys, files[index] + ' 键集合应与 ' + files[0] + ' 一致');
   }
@@ -156,6 +159,8 @@ test('控制台 UI 含音乐下载面板、操作接口与合规提示', () => {
   }
   assert.ok(html.includes('download-dir-input'));
   assert.ok(html.includes('downloads-list'));
+  assert.ok(html.includes('.ypm-part'));
+  assert.ok(html.includes('下载前需先登录对应平台账号'));
 });
 
 after(() => {

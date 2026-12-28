@@ -338,6 +338,12 @@ function installFetch() {
     if (u.includes('/cgi-bin/musics.fcg')) {
       const body = JSON.parse(init?.body || '{}');
       const method = body.req_0?.method;
+      if (method === 'DoSearchForQQMusicMobile') {
+        return encJson(200, { code: 0, req_0: { code: 0, data: {
+          body: { item_song: [{ mid: 'targetMid4201', name: '测试歌', title: '测试歌', singer: [{ name: '测试歌手' }], interval: 200, album: { name: '测试专辑' } }] },
+          meta: { sum: 1 },
+        } } });
+      }
       if (method === 'get_song_detail_yqq') {
         return encJson(200, { code: 0, req_0: { code: 0, data: {
           track_info: {
@@ -574,4 +580,34 @@ test('官方提示最长网易云档位 + 长账号仍保完整质量名且总�
     assert.ok(notices[0].length <= 120, level + ' 总长 ≤120：' + notices[0]);
     assert.ok(!/沉浸声/.test(notices[0]), '不再使用旧名沉浸声');
   }
+});
+
+
+test('官方桥接缓存命中仍按当前设置传递 lossless，而不是默认 high', async () => {
+  resetState({ officialBridge: 'fallback', track: 'netease:4201' });
+  settings.quality = 'lossless';
+  officialAlwaysUnavailable = true;
+  audioSpec = { sampleRate: 44100, bitsPerSample: 16 };
+  const baseFetch = fetchImpl;
+  const vkeyFiles = [];
+  let searchCount = 0;
+  fetchImpl = async (url, init) => {
+    if (String(url).includes('/cgi-bin/musics.fcg')) {
+      const body = JSON.parse(init?.body || '{}');
+      const method = body.req_0?.method;
+      if (method === 'DoSearchForQQMusicMobile') searchCount += 1;
+      if (method === 'UrlGetVkey') vkeyFiles.push(body.req_0?.param?.filename?.[0] || '');
+    }
+    return baseFetch(url, init);
+  };
+  const first = await stream({ id: 'netease:4201', quality: 'high' });
+  assert.match(first.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/AI00/);
+  assert.equal(vkeyFiles.length, 1);
+  assert.match(vkeyFiles[0], /^AI00/);
+  assert.equal(searchCount, 1);
+  const second = await stream({ id: 'netease:4201', quality: 'high' });
+  assert.match(second.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/AI00/);
+  assert.equal(vkeyFiles.length, 2);
+  assert.match(vkeyFiles[1], /^AI00/, '缓存命中时仍应使用 lossless 对应 AI00，而不是 high 的 M800');
+  assert.equal(searchCount, 1, '第二次应命中官方桥接缓存，不再搜索');
 });

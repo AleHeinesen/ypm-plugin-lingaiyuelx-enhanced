@@ -707,7 +707,7 @@
     <section class="page" data-page="downloads" aria-label="音乐下载" hidden>
       <div class="section-title"><h2>音乐下载</h2><p>仅通过当前登录的网易云 / QQ 音乐官方取址下载，音质跟随插件设置；下载在本地控制台进程内完成，可离开本页。</p></div>
       <div class="panel">
-        <div class="panel-head"><div><h2>下载目录</h2><p>仅支持本机绝对路径；目录不存在时会尝试创建，无法写入会明确报错。</p></div></div>
+        <div class="panel-head"><div><h2>下载目录</h2><p>仅支持本机绝对路径（拒绝符号链接目录）；目录不存在时会尝试创建，无法写入会明确报错。临时文件仅使用本插件专用 <code>.ypm-part</code> 后缀，不会删除其它程序的 <code>.part</code> 文件。</p></div></div>
         <div class="dl-dir-row">
           <input type="text" id="download-dir-input" placeholder="例如 C:/Users/.../Music/YesPlayMusic" autocomplete="off" spellcheck="false" aria-label="下载目录">
           <button class="primary sm" id="btn-download-dir-save" type="button">保存目录</button>
@@ -717,7 +717,7 @@
       </div>
       <div class="panel">
         <div class="panel-head">
-          <div><h2>下载任务</h2><p>并发上限 2；仅下载当前账号有权完整获取的音频；试听、VIP、付费或地区无版权曲目会明确失败。</p></div>
+          <div><h2>下载任务</h2><p>并发上限 2、未完成任务上限 50；下载前需先登录对应平台账号，仅下载当前账号有权完整获取的音频；试听、VIP、付费或地区无版权曲目会明确失败。</p></div>
           <div class="actions"><button class="ghost sm" id="btn-downloads-clear" type="button">清空已完成</button></div>
         </div>
         <div class="alert dl-notice" role="note">仅用于下载你拥有合法权利或平台已授权的内容；VIP/付费/试听曲目不会绕过限制，请勿传播或用于商业用途</div>

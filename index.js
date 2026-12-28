@@ -1247,7 +1247,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
     } else {
       const cachedTry = await tryStreamAccounts(
         targetApi,
-        { id: cached.targetId, quality },
+        { id: cached.targetId, quality: readQuality(target, quality) },
         targetAccounts,
         reserve,
         cached.accountId,
@@ -1814,7 +1814,7 @@ function downloadRequestTarget(value) {
   const { provider: decodedProvider, id } = decode(value);
   const provider = decodedProvider || PRIMARY;
   if (!PROVIDERS.includes(provider)) return null;
-  if (provider === 'netease' ? !/^\d+$/.test(id) : !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+  if (provider === 'netease' ? !/^\d{1,32}$/.test(id) : !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
   return { provider, id };
 }
 

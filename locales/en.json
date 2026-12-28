@@ -315,5 +315,7 @@
   "已加入下载队列，请在控制台查看进度": "Added to the download queue. Check progress in the console.",
   "仅支持下载网易云与 QQ 音乐歌曲": "Only NetEase Cloud Music and QQ Music songs can be downloaded.",
   "控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}": "The console is not running. Make sure Node.js 18+ is installed, enable \"Allow running local programs\" in the plugin menu, then reload the plugin; or open {url} manually.",
-  "加入下载队列失败": "Failed to add to download queue"
+  "加入下载队列失败": "Failed to add to download queue",
+  "请先登录网易云音乐后再下载": "Please sign in to NetEase Cloud Music before downloading",
+  "请先登录 QQ 音乐后再下载": "Please sign in to QQ Music before downloading"
 }
