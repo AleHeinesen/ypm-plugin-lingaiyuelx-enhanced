@@ -80,6 +80,17 @@ function resetConsoleProcess(proc) {
 function watchConsoleProcess(proc) {
   if (!proc) return;
   const onExit = () => resetConsoleProcess(proc);
+  // 真实宿主 3.2.0 的 host.spawn 返回冻结普通对象：只有 wait()，没有事件接口，
+  // 也没有 exitCode/killed 属性。wait() resolve/reject 都表示进程已结束。
+  if (typeof proc.wait === "function") {
+    try {
+      Promise.resolve(proc.wait()).then(onExit, onExit);
+      return;
+    } catch (_) {
+      onExit();
+      return;
+    }
+  }
   try {
     if (typeof proc.once === "function") {
       proc.once("exit", onExit);

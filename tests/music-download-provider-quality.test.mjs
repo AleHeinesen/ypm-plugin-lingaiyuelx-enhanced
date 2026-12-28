@@ -46,6 +46,7 @@ function decodeNeteaseBody(options) {
 }
 
 globalThis.fetch = async (url, options = {}) => {
+  fetchCalls += 1;
   const u = String(url);
   if (u.includes('interfacepc.music.163.com/eapi/song/enhance/player/url/v1')) {
     const body = decodeNeteaseBody(options);

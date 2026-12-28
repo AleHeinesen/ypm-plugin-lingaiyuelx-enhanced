@@ -143,6 +143,8 @@ test('9 个 locale 键集合一致且包含下载所需文案', () => {
     '仅支持下载网易云与 QQ 音乐歌曲',
     '控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}',
     '加入下载队列失败',
+    '请先登录网易云音乐后再下载',
+    '请先登录 QQ 音乐后再下载',
   ];
   for (const [index, map] of maps.entries()) {
     for (const key of required) assert.ok(Object.hasOwn(map, key), files[index] + ' 缺少 ' + key);

@@ -1147,7 +1147,10 @@ class DownloadManager {
           return { fileName, finalPath };
         } catch (e) {
           if (e && e.code === 'EEXIST') continue;
-          if (!e || !['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP'].includes(e.code)) {
+          // FAT/exFAT/网络盘等可能不支持硬链接，返回 EPERM/EINVAL/EXDEV 等错误；
+          // 这些情况回退到 wx 占位 + rename 的独占发布流程。
+          const linkFallbackCodes = ['ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EPERM', 'EINVAL', 'EXDEV', 'EMLINK'];
+          if (!e || !linkFallbackCodes.includes(e.code)) {
             throw mapFsError(e, '保存下载文件失败：');
           }
         }

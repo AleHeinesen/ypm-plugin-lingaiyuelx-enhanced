@@ -645,3 +645,32 @@ test('下载目录拒绝符号链接/联接点，最终发布不覆盖已存在�
     }
   }
 });
+
+test('文件系统不支持硬链接（EPERM/EINVAL/EXDEV）时回退到 wx 占位 + rename 发布', async () => {
+  for (const [index, code] of ['EPERM', 'EINVAL', 'EXDEV'].entries()) {
+    const dir = await tempDir('link-fallback-' + code);
+    const fsOps = {
+      stat: fs.stat.bind(fs),
+      mkdir: fs.mkdir.bind(fs),
+      realpath: fs.realpath.bind(fs),
+      readdir: fs.readdir.bind(fs),
+      unlink: fs.unlink.bind(fs),
+      rename: fs.rename.bind(fs),
+      open: fs.open.bind(fs),
+      writeFile: fs.writeFile.bind(fs),
+      link: async () => {
+        const err = new Error('hard link not supported');
+        err.code = code;
+        throw err;
+      },
+    };
+    const { manager } = makeManager(dir, { maxRetries: 0, fs: fsOps });
+    const { job } = await manager.enqueue({ source: 'netease', trackId: String(781 + index) });
+    const done = await manager.waitForJob(job.id);
+    assert.equal(done.status, 'done', code + ' 应回退成功');
+    assert.deepEqual(await fs.readFile(path.join(dir, done.fileName)), FLAC);
+    const names = await fs.readdir(dir);
+    assert.ok(names.includes(done.fileName));
+    assert.equal(names.some((name) => name.endsWith('.ypm-part')), false, '发布后不应残留 .ypm-part');
+  }
+});

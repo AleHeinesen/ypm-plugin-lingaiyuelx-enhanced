@@ -323,6 +323,9 @@ test('下载任务创建/查询/取消/重试/清空与严格输入校验', asyn
   assert.equal(wrongMethod.status, 405);
   const badClear = await rawRequest(srv.port, { method: 'POST', path: '/api/download/clear', headers, body: [] });
   assert.equal(badClear.status, 400);
+  const unknownClear = await rawRequest(srv.port, { method: 'POST', path: '/api/download/clear', headers, body: { foo: 1 } });
+  assert.equal(unknownClear.status, 400);
+  assert.match(String(unknownClear.json && unknownClear.json.error), /未知请求字段/);
   const cleared = await rawRequest(srv.port, { method: 'POST', path: '/api/download/clear', headers, body: {} });
   assert.equal(cleared.status, 200);
   assert.ok(cleared.json.cleared >= 1);
