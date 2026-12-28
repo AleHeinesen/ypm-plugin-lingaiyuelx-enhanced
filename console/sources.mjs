@@ -2202,7 +2202,7 @@ export function createSourceManager({ getApi, files, cache, log, getSettings }) 
     ensureInferredBackends(saved);
     const snapshot = trimEvaluationJobForSnapshot(saved, EVAL_STORAGE_LIMITS, MAX_EVALUATION_STORED_BYTES);
     savedEvaluation = snapshot;
-    writeJson(EVALUATION_FILE, snapshot);
+    writeCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, snapshot);
     logf('[evaluate] 检测到残留的评测中状态但无活跃任务，已复位为已停止');
     return true;
   }
@@ -2366,7 +2366,7 @@ export function createSourceManager({ getApi, files, cache, log, getSettings }) 
   }
 
   function readSavedEvaluation() {
-    if (!savedEvaluationLoaded) {
+    if (!savedEvaluationLoaded || !activeEvaluation) {
       try {
         savedEvaluation = normalizeSavedEvaluation(readCacheJson(EVALUATION_FILE, LEGACY_EVALUATION_FILE, null));
         savedEvaluationLoaded = true;

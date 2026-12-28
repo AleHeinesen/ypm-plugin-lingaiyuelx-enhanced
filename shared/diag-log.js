@@ -1,6 +1,6 @@
 // 将插件运行期 console 输出同步写入统一缓存目录 cache/logs/diagnostics.log，
 // 遵循按日归档、保留 3 天、无单次上限并计入缓存总上限的统一规则。
-import { unmaskText } from './unmask.js';
+import { redactLog } from './error-text.js';
 import { getHost } from './host-context.js';
 
 const LOG_NAME = 'diagnostics';
@@ -8,7 +8,7 @@ const LEGACY_LOG_FILE = 'logs/diagnostics.log';
 const FALLBACK_MAX_CHARS = 256 * 1024;
 const MAX_MESSAGE = 16 * 1024;
 const FLUSH_DELAY_MS = 250;
-const live = { pending: '', timer: null, cleanedLegacy: false };
+const live = { pending: '', timer: null };
 
 function cacheLogApi() {
   const hostApi = getHost();
@@ -57,6 +57,12 @@ function formatArg(value) {
   return String(value);
 }
 
+export function clearDiagnosticBuffer() {
+  if (live.timer != null) clearTimeout(live.timer);
+  live.timer = null;
+  live.pending = '';
+}
+
 function flush(force = false) {
   if (!force && !live.pending) return;
   const chunk = live.pending;
@@ -64,13 +70,6 @@ function flush(force = false) {
   if (!chunk) return;
   const cacheLog = cacheLogApi();
   if (cacheLog) {
-    if (!live.cleanedLegacy) {
-      live.cleanedLegacy = true;
-      try {
-        const files = filesApi();
-        if (files && typeof files.remove === 'function') files.remove(LEGACY_LOG_FILE);
-      } catch (_) { /* 忽略旧日志清理失败 */ }
-    }
     try {
       cacheLog.appendLog(LOG_NAME, chunk);
     } catch (_) { /* 日志落盘失败不影响插件 */ }
@@ -107,8 +106,8 @@ function scheduleFlush(immediate = false) {
 }
 
 function appendEntry(prefix, message, detail = '') {
-  let body = unmaskText(String(message == null ? '' : message)).slice(0, MAX_MESSAGE);
-  let extra = unmaskText(String(detail == null ? '' : detail)).slice(0, MAX_MESSAGE);
+  let body = redactLog(String(message == null ? '' : message)).slice(0, MAX_MESSAGE);
+  let extra = redactLog(String(detail == null ? '' : detail)).slice(0, MAX_MESSAGE);
   if (!body && !extra) body = '';
   let out = '[' + stamp() + '] ' + prefix + '\n';
   const writeBody = (text) => {
@@ -123,11 +122,11 @@ function appendEntry(prefix, message, detail = '') {
 }
 
 export function markDiagnostic(event, message = '', detail = '') {
-  if (isConsoleRuntime()) return;
+  if (isConsoleRuntime() || (event === 'loaded' && getHost()?.cache?.persistentDiagnostics)) return;
   appendEntry('lifecycle/' + String(event || 'event'), message, detail);
 }
 
-if (!isConsoleRuntime() && typeof globalThis.console === 'object' && globalThis.console) {
+if (!isConsoleRuntime() && !getHost()?.cache?.persistentDiagnostics && typeof globalThis.console === 'object' && globalThis.console) {
   const native = globalThis.console;
   const wrap = (level) => {
     const original = typeof native[level] === 'function' ? native[level] : null;

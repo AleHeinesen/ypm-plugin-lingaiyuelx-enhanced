@@ -191,7 +191,8 @@ export function buildTerminalLogCommand() {
   if (!api) return { ok: false, error: '宿主环境不可用' };
   const platform = currentPlatform();
   if (!['win32', 'darwin', 'linux'].includes(platform)) return { ok: false, error: '暂不支持当前系统' };
-  if (!api.files || typeof api.files.write !== 'function') return { ok: false, error: '当前宿主不支持文件写入' };
+  const store = typeof api.cache?.write === 'function' ? api.cache : api.files;
+  if (!store || typeof store.write !== 'function') return { ok: false, error: '当前宿主不支持文件写入' };
   const paths = logPaths(api, platform);
   if (!paths.diag) return { ok: false, error: '无法确定日志目录' };
   const isWindows = platform === 'win32';
@@ -199,12 +200,12 @@ export function buildTerminalLogCommand() {
   const content = isWindows ? buildWindowsLogScript(paths) : buildUnixLogScript(paths);
   let savedUrl = '';
   try {
-    savedUrl = api.files.write(scriptName, isWindows ? '\uFEFF' + content : content) || '';
+    savedUrl = store.write(scriptName, isWindows ? '\uFEFF' + content : content) || '';
   } catch (e) {
     return { ok: false, error: '写入终端脚本失败：' + (e?.message || e) };
   }
   let scriptPath = '';
-  if (api.dataDir) scriptPath = joinPath(platform, api.dataDir, 'files', scriptName);
+  if (api.dataDir) scriptPath = joinPath(platform, api.dataDir, store === api.cache ? 'cache' : 'files', scriptName);
   if (!scriptPath) scriptPath = fileUrlToPath(savedUrl, platform);
   const spec = buildTerminalLogSpec(platform, scriptPath);
   if (!spec.ok) return spec;

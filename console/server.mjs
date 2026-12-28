@@ -4,7 +4,7 @@
 // 为什么需要它：YesPlayMusic 宿主只有一个账号槽位，两个音源的登录无法在应用内切换。
 // 插件能访问 127.0.0.1（已实测），所以把账号管理搬到本地网页，直接读写插件的 storage.json。
 import http from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
@@ -16,10 +16,10 @@ import { summarizeSharedBackends } from '../shared/lx-backends.js';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
-import { cleanErrorText } from '../shared/error-text.js';
+import { cleanErrorText, redactLog } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
 import { createDownloadManager, validateDownloadDirInput, ensureDownloadDir } from './download-manager.mjs';
-import { createProbeLogger } from './probe-log.mjs';
+import { redactSensitiveText } from './probe-log.mjs';
 import { buildTerminalLogCommand } from '../shared/terminal-command.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -131,59 +131,18 @@ const evaluationTracks = new Map();
 const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
 const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
-const PROBE_FILE = path.join(CACHE_LOGS_DIR, 'probe.log');
-function localDayStamp(d = new Date()) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-function pruneOldProbeLogs(retentionDays = 3) {
-  if (!existsSync(CACHE_LOGS_DIR)) return;
-  const now = new Date();
-  const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - retentionDays).getTime();
-  try {
-    for (const name of readdirSync(CACHE_LOGS_DIR)) {
-      const m = /^probe-(\d{4})-(\d{2})-(\d{2})\.log$/.exec(name);
-      if (!m) continue;
-      const ts = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
-      if (ts < cutoff) {
-        try { unlinkSync(path.join(CACHE_LOGS_DIR, name)); } catch { /* 忽略 */ }
-      }
-    }
-  } catch { /* 忽略 */ }
-}
+let logCache;
 function appendProbeLine(line) {
-  try {
-    mkdirSync(CACHE_LOGS_DIR, { recursive: true });
-    const today = localDayStamp();
-    if (existsSync(PROBE_FILE)) {
-      const st = statSync(PROBE_FILE);
-      if (st.size > 0) {
-        const modDay = localDayStamp(st.mtime);
-        if (modDay !== today) {
-          const archive = path.join(CACHE_LOGS_DIR, `probe-${modDay}.log`);
-          if (existsSync(archive)) {
-            appendFileSync(archive, readFileSync(PROBE_FILE));
-            unlinkSync(PROBE_FILE);
-          } else {
-            renameSync(PROBE_FILE, archive);
-          }
-          pruneOldProbeLogs(3);
-        }
-      }
-    }
-    appendFileSync(PROBE_FILE, line + '\n', 'utf8');
-  } catch { /* 落盘失败不影响主流程 */ }
+  try { logCache?.appendLog('probe', line + '\n'); } catch (_) { /* Diagnostics must not interrupt a request. */ }
 }
 // Clean up legacy /tmp/ypm-probe.log once now that probe logs live under plugin-data/<id>/cache/logs/.
 try {
   const legacyProbe = path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
   if (existsSync(legacyProbe)) unlinkSync(legacyProbe);
 } catch { /* 忽略 */ }
-pruneOldProbeLogs(3);
 const log = (msg) => {
   const line = new Date().toISOString().slice(11, 19) + ' ' + msg;
   console.log(line);
-  appendProbeLine(line);
 };
 // 第三方洛雪脚本偶尔会抛出没人接管的异步拒绝；控制台不能因此退出
 process.on('unhandledRejection', (reason) => {
@@ -194,8 +153,9 @@ process.on('unhandledRejection', (reason) => {
 for (const level of ['log', 'warn', 'error']) {
   const original = console[level].bind(console);
   console[level] = (...args) => {
-    original(...args);
-    appendProbeLine(new Date().toISOString().slice(11, 19) + ' [' + level + '] ' + args.map(String).join(' '));
+    const line = redactSensitiveText(redactLog(args.map(String).join(' ')));
+    original(line);
+    appendProbeLine(new Date().toISOString().slice(11, 19) + ' [' + level + '] ' + line);
   };
 }
 
@@ -297,6 +257,7 @@ const hostBridge = installHost({
   onLog: (m) => log('[host] ' + m),
 });
 
+logCache = hostBridge.cache;
 let activeLogin = null;
 
 const pluginApi = () => import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
@@ -1299,7 +1260,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const info = await api.importSourceFromUrl({ name, url: sourceUrl });
         sourceManager.onManualImport(info.name);
-        log('从网络导入「' + info.name + '」: ' + (info.from || sourceUrl));
+        log('从网络导入「' + info.name + '」: ' + cleanErrorText(info.from || sourceUrl));
         return json(res, 200, { ok: true, info, scripts: api.listSources() });
       } catch (e) {
         const message = e && e.message ? e.message : String(e);

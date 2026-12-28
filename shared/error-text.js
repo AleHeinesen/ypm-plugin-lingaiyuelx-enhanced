@@ -11,3 +11,13 @@ export function cleanErrorText(value) {
   text = text.replace(/\s+/g, ' ').trim();
   return text.length > 180 ? text.slice(0, 177) + '…' : text;
 }
+
+// Keep timestamps and line breaks while masking credentials in persisted diagnostics.
+export function redactLog(value) {
+  return unmaskText(String(value ?? ''))
+    .replace(/https?:\/\/[^\s"'<>]+/gi, url => {
+      try { return new URL(url).origin; } catch (_) { return '[URL]'; }
+    })
+    .replace(/\b((?:set-)?cookie|(?:proxy-)?authorization)\s*[:=][^\n]*/gi, '$1=***')
+    .replace(/(\b[\w-]{0,64}(?:token|password|passwd|secret|cookie|authorization|MUSIC_U|MUSIC_A|__csrf)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&]+)/gi, '$1***');
+}
