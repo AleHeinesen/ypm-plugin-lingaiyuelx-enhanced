@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import * as model from './models.js';
 import { lyricText } from './lyrics.js';
 import { hash33 } from './crypto.js';
-import { detectTrialUrl } from '../../shared/audio-probe.js';
+import { detectTrialUrl, normalizeQualityMode } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
@@ -2065,9 +2065,11 @@ const QQ_MODE_FORMATS = {
   standard: ['standard'],
 };
 
-export async function stream({ id, quality = 'high', deadline, credential: suppliedCredential }) {
-  const mode = qualityOf('qq');
+export async function stream({ id, quality, deadline, credential: suppliedCredential, requireAuth = false }) {
+  // 尊重显式传入的音质（下载等功能指定档位），非法/缺省时回退当前设置。
+  const mode = normalizeQualityMode(quality) || qualityOf('qq');
   const wanted = QQ_MODE_FORMATS[mode] || QQ_MODE_FORMATS.auto_best;
+  if (requireAuth && !(suppliedCredential?.musickey || signedIn())) fail('signIn', '请先登录 QQ 音乐后再下载');
   if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
   const song = await songDetail(id, { deadline });
   const mid = resourceId(song.mid || id), media = song.file?.media_mid;

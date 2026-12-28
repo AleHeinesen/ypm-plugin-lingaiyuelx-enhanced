@@ -310,5 +310,12 @@
   "吉他": "Gitarre",
   "钢琴": "Klavier",
   "器乐": "Instrumental",
-  "00后": "2000er"
+  "00后": "2000er",
+  "下载歌曲": "Song herunterladen",
+  "已加入下载队列，请在控制台查看进度": "Zur Download-Warteschlange hinzugefügt. Fortschritt in der Konsole ansehen.",
+  "仅支持下载网易云与 QQ 音乐歌曲": "Nur Lieder von NetEase Cloud Music und QQ Music werden unterstützt.",
+  "控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}": "Die Konsole läuft nicht. Stelle sicher, dass Node.js 18+ installiert ist, aktiviere „Lokale Programme ausführen“ im Plugin-Menü und lade das Plugin neu; oder öffne {url} manuell.",
+  "加入下载队列失败": "Hinzufügen zur Download-Warteschlange fehlgeschlagen",
+  "请先登录网易云音乐后再下载": "Bitte melde dich vor dem Herunterladen bei NetEase Cloud Music an",
+  "请先登录 QQ 音乐后再下载": "Bitte melde dich vor dem Herunterladen bei QQ Music an"
 }

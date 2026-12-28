@@ -11,6 +11,7 @@ import { setConsoleAlive } from './console-state.js';
 import { getHost } from './host-context.js';
 
 const CONSOLE_PORT = 47800;
+export const CONSOLE_LAUNCH_FAILURE_MESSAGE = "控制台未能启动：请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件";
 let consoleProc = null;
 let consoleTried = false;
 
@@ -68,23 +69,56 @@ function notifyLaunchFailure(message) {
   return false;
 }
 
-function launch() {
-  if (consoleTried) return;
+function resetConsoleProcess(proc) {
+  if (consoleProc !== proc) return;
+  consoleProc = null;
+  consoleTried = false;
+  setConsoleAlive(false);
+  console.warn("[console] 控制台进程已退出，下次操作将尝试重新拉起");
+}
+
+function watchConsoleProcess(proc) {
+  if (!proc) return;
+  const onExit = () => resetConsoleProcess(proc);
+  // 真实宿主 3.2.0 的 host.spawn 返回冻结普通对象：只有 wait()，没有事件接口，
+  // 也没有 exitCode/killed 属性。wait() resolve/reject 都表示进程已结束。
+  if (typeof proc.wait === "function") {
+    try {
+      Promise.resolve(proc.wait()).then(onExit, onExit);
+      return;
+    } catch (_) {
+      onExit();
+      return;
+    }
+  }
+  try {
+    if (typeof proc.once === "function") {
+      proc.once("exit", onExit);
+      proc.once("close", onExit);
+    } else if (typeof proc.on === "function") {
+      proc.on("exit", onExit);
+    }
+  } catch (_) { /* 老宿主返回的进程对象可能没有事件接口 */ }
+}
+
+function launch(options = {}) {
+  const notify = options.notify !== false;
+  if (consoleTried) return false;
   consoleTried = true;
-  const failureMessage = "控制台未能启动：请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件";
+  const failureMessage = CONSOLE_LAUNCH_FAILURE_MESSAGE;
   const host = getHost();
   if (!host || typeof host.spawn !== "function") {
     console.warn("[console] 宿主不支持 host.spawn，控制台需要手动启动");
     setConsoleAlive(false);
-    notifyLaunchFailure(failureMessage);
-    return;
+    if (notify) notifyLaunchFailure(failureMessage);
+    return false;
   }
 
   const dir = (host.dir || "").replace(/\\/g, "/");
   if (!dir) {
     setConsoleAlive(false);
-    notifyLaunchFailure(failureMessage);
-    return;
+    if (notify) notifyLaunchFailure(failureMessage);
+    return false;
   }
   const script = dir + "/console/server.mjs";
   const args = [script, "--plugin-dir", dir];
@@ -97,9 +131,10 @@ function launch() {
   for (const bin of candidates) {
     try {
       consoleProc = host.spawn(bin, args);
+      watchConsoleProcess(consoleProc);
       setConsoleAlive(true);
       console.warn("[console] 已启动管理控制台 http://127.0.0.1:" + CONSOLE_PORT + "（" + bin + "）");
-      return;
+      return true;
     } catch (e) {
       failures.push(bin + "：" + (e && e.message ? e.message : e));
     }
@@ -111,7 +146,38 @@ function launch() {
     (failures.length ? "尝试结果：" + failures.join("；") + "。" : "") +
     message + "。"
   );
-  notifyLaunchFailure(message);
+  if (notify) notifyLaunchFailure(message);
+  return false;
+}
+
+/**
+ * 按需确保控制台可用：先探测，最近没试过就尝试拉起，并短暂等待端口就绪。
+ * 供右键菜单等交互动作调用；不重复弹失败 toast，由调用方给出清晰指引。
+ */
+export async function ensureConsoleRunning(options = {}) {
+  const waitMs = Number.isFinite(options.waitMs) ? Math.max(0, options.waitMs) : 2500;
+  if (await consoleAlive()) {
+    setConsoleAlive(true);
+    return { ok: true };
+  }
+  setConsoleAlive(false);
+  if (consoleProc && (consoleProc.exitCode != null || consoleProc.killed)) {
+    consoleProc = null;
+    consoleTried = false;
+  }
+  let attempted = Boolean(consoleProc);
+  if (!consoleTried) attempted = launch({ notify: false }) || attempted;
+  if (!attempted) return { ok: false, message: CONSOLE_LAUNCH_FAILURE_MESSAGE };
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    if (await consoleAlive()) {
+      setConsoleAlive(true);
+      return { ok: true };
+    }
+  }
+  setConsoleAlive(false);
+  return { ok: false, message: CONSOLE_LAUNCH_FAILURE_MESSAGE };
 }
 
 /** 插件停用时调用；spawn 的进程宿主会自己收，这里只清引用 */
@@ -120,6 +186,7 @@ export function shutdownConsole() {
     try { consoleProc.kill(); } catch (_) { /* 已结束 */ }
   }
   consoleProc = null;
+  consoleTried = false;
 }
 
 export function consoleStatus() {

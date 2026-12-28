@@ -22,7 +22,7 @@ import {
 } from './shared/notice.js';
 import { buildTerminalLogCommand } from './shared/terminal-command.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
-import './shared/console-launcher.js';
+import { ensureConsoleRunning } from './shared/console-launcher.js';
 import { getHost } from './shared/host-context.js';
 
 const registry = { netease, qq };
@@ -1204,7 +1204,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
   const sourceAccounts = accountsForProvider(provider);
   const sourceTry = await tryStreamAccounts(
     registry[provider],
-    { id, quality },
+    { id, quality: readQuality(provider, quality) },
     sourceAccounts.length ? sourceAccounts : [null],
     reserve,
     '',
@@ -1247,7 +1247,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
     } else {
       const cachedTry = await tryStreamAccounts(
         targetApi,
-        { id: cached.targetId, quality },
+        { id: cached.targetId, quality: readQuality(target, quality) },
         targetAccounts,
         reserve,
         cached.accountId,
@@ -1301,7 +1301,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
     if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
     const targetTry = await tryStreamAccounts(
       targetApi,
-      { id: match.id, quality },
+      { id: match.id, quality: readQuality(target, quality) },
       targetAccounts,
       reserve,
       '',
@@ -1339,7 +1339,7 @@ async function tryOtherOfficial({ provider, target, id, quality, deadline, notic
     } else {
       try {
         console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
-        const result = await targetApi.stream({ id: cached.targetId, quality, deadline });
+        const result = await targetApi.stream({ id: cached.targetId, quality: readQuality(target, quality), deadline });
         await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
         return result;
       } catch (e) {
@@ -1365,7 +1365,7 @@ async function tryOtherOfficial({ provider, target, id, quality, deadline, notic
   for (const match of matches) {
     if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
     try {
-      const result = await targetApi.stream({ id: match.id, quality, deadline });
+      const result = await targetApi.stream({ id: match.id, quality: readQuality(target, quality), deadline });
       rememberOfficialMatch(cacheKey, match.id, accountStore.activeId(target) || '');
       console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
         '（匹配分 ' + match.score + '）');
@@ -1585,7 +1585,7 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
     }
 
     try {
-      const result = await api.stream({ id, quality, deadline });
+      const result = await api.stream({ id, quality: readQuality(provider, quality), deadline });
       // 原生官方直连成功（off / fallback / prefer 回原平台）同样提示来源与音质
       await notifyOfficialBridge(noticeId, provider, accountStore.current(provider), result);
       return { ...result, url: result.url };
@@ -1810,6 +1810,14 @@ export function removeAccount({ provider, id }) {
   return api.removeAccount(id);
 }
 
+function downloadRequestTarget(value) {
+  const { provider: decodedProvider, id } = decode(value);
+  const provider = decodedProvider || PRIMARY;
+  if (!PROVIDERS.includes(provider)) return null;
+  if (provider === 'netease' ? !/^\d{1,32}$/.test(id) : !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
+  return { provider, id };
+}
+
 function rawPlaylistRef(playlist) {
   if (!playlist) return playlist;
   if (typeof playlist === 'string') return decode(playlist).id;
@@ -1842,6 +1850,8 @@ export function trackMenu({ track, playlist } = {}) {
     { id: 'copy-terminal-command', title: t('复制终端命令') },
   ];
   if (track?.id) extra.push({ id: 'copy-direct-url', title: t('复制歌曲直链') });
+  const downloadTarget = downloadRequestTarget(track?.id);
+  if (downloadTarget) extra.push({ id: 'download-song', title: t('下载歌曲') });
   const switchItems = [];
   for (const provider of PROVIDERS) {
     try {
@@ -1917,6 +1927,30 @@ export async function menuAction(args) {
     const result = buildTerminalLogCommand();
     if (!result.ok) return { toast: result.error || '无法生成终端命令' };
     return { copy: result.command, toast: t('已复制终端命令，粘贴到终端运行即可') };
+  }
+  if (args?.id === 'download-song') {
+    const targetInfo = downloadRequestTarget(args?.track?.id);
+    if (!targetInfo) return { toast: t('仅支持下载网易云与 QQ 音乐歌曲') };
+    try {
+      const ensured = await ensureConsoleRunning();
+      if (!ensured.ok) {
+        return { toast: t('控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}', { url: CONSOLE_URL }) };
+      }
+      const res = await fetch(CONSOLE_URL + '/api/download', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: targetInfo.provider, trackId: targetInfo.id }),
+        signal: AbortSignal.timeout(8000),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* 非 JSON 错误响应 */ }
+      if (!res.ok) return { toast: (data && data.error) || t('加入下载队列失败') };
+      return { toast: t('已加入下载队列，请在控制台查看进度') };
+    } catch (e) {
+      setConsoleAlive(false);
+      console.warn('[multisource] 请求控制台下载失败：' + cleanErrorText(e));
+      return { toast: t('控制台未运行，请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件；也可手动访问 {url}', { url: CONSOLE_URL }) };
+    }
   }
   if (args?.id === 'copy-direct-url') {
     try {
