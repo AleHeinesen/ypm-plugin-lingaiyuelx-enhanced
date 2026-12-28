@@ -1304,6 +1304,8 @@ export async function stream({ id: value, quality = "high", deadline, credential
 }
 
 const lyricText = (value) => typeof value === "string" ? value : value?.lyric || "";
+// romaji 仅纯空白/null 时视为没有，不向宿主返回空字段。
+const romajiText = (value) => lyricText(value).trim();
 // 网易云会用「暂无歌词」「纯音乐」等占位行代替空歌词，不能只判断字符串是否为空。
 const LYRIC_PLACEHOLDER = /^(暂无歌词|无歌词|纯音乐|纯音乐，?请欣赏)$/;
 function missingOnlineLyrics(lrc, response) {
@@ -1399,11 +1401,11 @@ function parseYrc(yrc, translationLrc = "", romajiLrc = "") {
 export async function lyrics({ id: value }) {
   if (isPodcastTrack(value)) return { lrc: "" };
   const songId = id(value);
-  const j = await api("/api/song/lyric", { id: songId, tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
+  const j = await api("/api/song/lyric", { id: songId, tv: -1, lv: -1, rv: -1, kv: -1, yv: -1, _nmclfl: 1 });
   let lrc = j.lrc?.lyric || "";
   let translation = j.tlyric?.lyric || "";
-  // 网易云 /api/song/lyric 在 rv:-1 时直接返回 romalrc，不需要再请求 /lyric/new。
-  let romaji = lyricText(j.romalrc);
+  // 网易云 /api/song/lyric 在 rv:-1 时直接返回 romalrc；yv:-1 才会返回 yrc 逐字歌词。
+  let romaji = romajiText(j.romalrc);
   // yrc 带逐字时间；取不到就只交行级 lrc，由宿主退回逐行滚动。
   let lines = parseYrc(lyricText(j.yrc), translation, romaji);
   // 云盘歌曲没有在线歌词时，读取上传文件内嵌的歌词；普通曲库文件不带歌词。
@@ -1415,7 +1417,7 @@ export async function lyrics({ id: value }) {
       if (embedded.trim()) {
         lrc = embedded;
         translation = lyricText(cloud.tlyric);
-        romaji = lyricText(cloud.romalrc);
+        romaji = romajiText(cloud.romalrc);
         // 内嵌歌词通常没有逐字信息，换源后不能沿用上一首的 words。
         lines = undefined;
       }
