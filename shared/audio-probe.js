@@ -299,7 +299,19 @@ function parseMp3Info(bytes, totalBytes) {
     const seconds = (totalBytes - offset - 128) * 8 / bitrate;
     if (seconds > 0) return { ...base, seconds, exact: false };
   }
-  return empty;
+  return base;
+}
+
+// A large ID3 tag can fill the entire Range response before the first frame.
+export function matchesAudioHeader(bytes, ext) {
+  if (bytes.length < 4) return false;
+  const tag = id3Info(bytes);
+  const offset = tag?.end || 0;
+  if (tag && offset + 4 > bytes.length) return bytes[3] >= 2 && bytes[3] <= 4;
+  if (ext === '.flac') {
+    return asciiAt(bytes, offset, 4) === 'fLaC' && parseFlacStreamInfo(bytes, offset)?.sampleRate > 0;
+  }
+  return ext === '.mp3' && asciiAt(bytes, offset, 4) !== 'fLaC' && parseMp3Info(bytes).layer === 1;
 }
 
 function parseMp3Duration(bytes, totalBytes) {

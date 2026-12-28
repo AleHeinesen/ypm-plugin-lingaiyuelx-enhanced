@@ -1687,10 +1687,12 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
   return shared.then(cloneStreamResult);
 }
 
-/**
- * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
- * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
- */
+// Keep temporary probe failures out of the account/unavailable cache.
+// Only the source platform can authorize a third-party lookup by its ID.
+function canFallback(provider, error) {
+  return enabled() && (error?.code === 'unavailable' || (provider === 'qq' && error?.qqProbeTimeout === true));
+}
+
 async function streamOnce({ id: value, quality = '', silent = false }) {
   const { provider, api, id } = target(value);
   const noticeId = silent ? '' : value;
@@ -1706,7 +1708,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
     if (auto?.result) return { ...auto.result, url: auto.result.url };
     const failure = auto?.unavailableError || auto?.error;
     if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
-    if (!enabled() || failure.code !== 'unavailable') throw failure;
+    if (!canFallback(provider, failure)) throw failure;
     const officialError = failure.message || '';
     const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
       await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
@@ -1745,7 +1747,7 @@ async function streamOnce({ id: value, quality = '', silent = false }) {
       const bridged = await tryBridge(deadline, fallbackTarget);
       if (bridged) return { ...bridged, url: bridged.url };
     }
-    if (!enabled() || e?.code !== 'unavailable') throw e;
+    if (!canFallback(provider, e)) throw e;
 
     // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，
     // 第三方音源往往支持同一个平台，能直接换到可播地址。
