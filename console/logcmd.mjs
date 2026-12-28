@@ -2,12 +2,10 @@
 //
 // 控制台把 shared/terminal-command.js 生成的结构化 argv（与播放页右键
 // 「复制终端命令」同源）交给这里，在各平台原生终端窗口中启动。
+// Windows 直接 spawn PowerShell 并传参数数组，不经过 cmd 层或 PowerShell 命令字符串拼接。
+import { spawn } from 'node:child_process';
 
 export const LOG_TERMINAL_TITLE = '小林的音源扩展 · 终端日志';
-
-function psQuote(value) {
-  return "'" + String(value).replace(/'/g, "''") + "'";
-}
 
 function shQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
@@ -43,18 +41,15 @@ export function planTerminalWindow(platform, options) {
   const baseCwd = cwd ? { cwd } : {};
 
   if (platform === 'win32') {
-    const psCommand = '$Host.UI.RawUI.WindowTitle = ' + psQuote(title) + '; & ' +
-      argv.map(psQuote).join(' ');
-    const viaCmdStart = (shell, via) => ({
-      via,
-      cmd: 'cmd.exe',
-      args: ['/d', '/c', 'start', '', shell, '-NoLogo', '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
-      ...baseCwd,
-    });
-    return {
-      ...viaCmdStart('powershell.exe', 'PowerShell'),
-      fallbacks: [viaCmdStart('pwsh.exe', 'PowerShell (pwsh)')],
-    };
+    // 不从 cmd 层拼接命令行：直接 spawn powershell.exe / pwsh.exe，
+    // 把 dataDir 中的 %VAR%、&、引号等作为独立 argv 传入。
+    const shellPrefix = /(?:^|[\\/])(?:powershell|pwsh)(?:\.exe)?$/i.test(argv[0] || '');
+    const shellArgs = shellPrefix ? argv.slice(1) : argv;
+    const plans = [
+      { via: 'PowerShell', cmd: 'powershell.exe', args: [...shellArgs], ...baseCwd },
+      { via: 'PowerShell (pwsh)', cmd: 'pwsh.exe', args: [...shellArgs], ...baseCwd },
+    ];
+    return { ...plans[0], fallbacks: plans.slice(1) };
   }
 
   const shellCommand = 'exec ' + argv.map(shQuote).join(' ');
@@ -100,4 +95,74 @@ export function planTerminalWindow(platform, options) {
   ];
   const plans = terminals.map(([cmd, args]) => ({ via: cmd, cmd, args, ...baseCwd }));
   return { ...plans[0], fallbacks: plans.slice(1) };
+}
+
+export function terminalPlanCandidates(plan) {
+  if (!plan) return [];
+  return [plan, ...(Array.isArray(plan.fallbacks) ? plan.fallbacks : [])];
+}
+
+/**
+ * 依次启动终端计划，返回首个成功候选或全部失败信息。
+ * 允许注入 spawnImpl 便于测试，不真正弹出终端窗口。
+ * @param {{via: string, cmd: string, args: string[], cwd?: string, fallbacks?: object[]}} plan
+ * @param {{cwd?: string, timeoutMs?: number, spawnImpl?: Function}} [options]
+ */
+export async function launchTerminalPlan(plan, options = {}) {
+  const spawnImpl = options.spawnImpl || spawn;
+  const attempts = terminalPlanCandidates(plan);
+  const failures = [];
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 1000;
+  const defaultCwd = options.cwd || '';
+
+  for (const attempt of attempts) {
+    const started = await new Promise((resolve) => {
+      let settled = false;
+      let child;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      try {
+        child = spawnImpl(attempt.cmd, attempt.args, {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+          cwd: attempt.cwd || defaultCwd || undefined,
+        });
+      } catch (e) {
+        finish({ ok: false, error: e && e.message ? e.message : String(e) });
+        return;
+      }
+      if (!child || typeof child.once !== 'function') {
+        finish({ ok: true });
+        return;
+      }
+      child.once('error', (e) => {
+        finish({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+      child.once('spawn', () => {
+        if (settled) return;
+        settled = true;
+        if (typeof child.unref === 'function') child.unref();
+        resolve({ ok: true });
+      });
+      // 兜底：个别平台不给 spawn 事件，等待 1 秒仍无报错就当已启动
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (typeof child.unref === 'function') child.unref();
+        resolve({ ok: true });
+      }, timeoutMs);
+      if (typeof timer.unref === 'function') timer.unref();
+    });
+
+    if (started.ok) {
+      return { ok: true, attempt, tried: attempts.map((a) => a.via), failures };
+    }
+    failures.push(attempt.via + ': ' + started.error);
+  }
+
+  return { ok: false, tried: attempts.map((a) => a.via), failures };
 }

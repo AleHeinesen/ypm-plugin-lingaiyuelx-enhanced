@@ -44,35 +44,13 @@ function fileUrlToPath(url, platform) {
   return normalizeHostPlatform(platform) === 'win32' ? rest.replace(/\//g, '\\') : rest;
 }
 
+// PowerShell 单引号字面量：$、反引号、%、&、双引号均不展开，单引号按 PowerShell 规则双写。
 function psQuote(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
 }
 
 function shQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
-}
-
-// 按 Windows 命令行解析规则引用单个参数：始终加双引号，引号前反斜杠翻倍，末尾反斜杠翻倍。
-function quoteWindowsArg(value) {
-  const text = String(value);
-  let out = '"';
-  let backslashes = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '\\') {
-      backslashes += 1;
-      continue;
-    }
-    if (ch === '"') {
-      out += '\\'.repeat(backslashes * 2 + 1) + '"';
-      backslashes = 0;
-      continue;
-    }
-    out += '\\'.repeat(backslashes) + ch;
-    backslashes = 0;
-  }
-  out += '\\'.repeat(backslashes * 2) + '"';
-  return out;
 }
 
 function logPaths(api, platform) {
@@ -197,8 +175,10 @@ export function buildTerminalLogSpec(platform, scriptPath) {
   const argv = isWindows
     ? ['powershell.exe', '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', target]
     : ['sh', target];
+  // Windows 右键命令按 PowerShell 语法复制：单引号字面量可避免双引号内 $() 展开与
+  // 反引号/&/%VAR% 二次解析；控制台直接 spawn 同一 argv，不经过 shell/cmd 拼接。
   const command = isWindows
-    ? 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ' + quoteWindowsArg(target)
+    ? 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ' + psQuote(target)
     : 'sh ' + shQuote(target);
   return { ok: true, platform: normalized, isWindows, scriptName, scriptPath: target, argv, command };
 }

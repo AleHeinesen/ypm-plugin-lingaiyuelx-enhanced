@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,7 @@ const stubHost = {
   files: {
     write(name, data) {
       stubHost.writes.push({ name, data: String(data) });
-      return pathToFileURL(path.join(stubHost.dataDir || tmpdir(), 'files', name)).href;
+      return pathToFileURL(path.join(tmpdir(), 'ypm-stub-files', name)).href;
     },
   },
 };
@@ -34,7 +35,7 @@ function shQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-test('buildTerminalLogCommand 与纯函数在 Windows/Linux/macOS 下生成同一命令且安全引用路径', () => {
+test('buildTerminalLogCommand 与纯函数在 Windows/Linux/macOS 下生成同一命令且安全引用路径', (t) => {
   const cases = [
     {
       hostPlatform: 'windows',
@@ -76,7 +77,7 @@ test('buildTerminalLogCommand 与纯函数在 Windows/Linux/macOS 下生成同�
     assert.equal(result.scriptName, item.scriptName);
     assert.equal(result.scriptPath, item.scriptPath);
     assert.equal(result.command, item.commandPrefix + (item.platform === 'win32'
-      ? '"' + item.scriptPath + '"'
+      ? psQuote(item.scriptPath)
       : shQuote(item.scriptPath)));
     assert.deepEqual(result.argv, [...item.argv, item.scriptPath]);
 
@@ -103,22 +104,50 @@ test('buildTerminalLogCommand 与纯函数在 Windows/Linux/macOS 下生成同�
   assert.ok(unixResult.command.includes("'\\''"));
   assert.equal(unixResult.argv[1], unixScript);
 
-  // Windows 引号/空格路径：按命令行规则转义，仍是一个 -File 参数。
-  const winDir = 'C:\\tmp\\a" & calc\\data dir';
+  // Windows 路径含 PowerShell 元字符：单引号字面量，$() / %VAR% / & / 反引号 / 引号均按字面量传入。
+  const marker = path.join(tmpdir(), 'ypm-ps-inject-' + process.pid + '.txt');
+  try { rmSync(marker, { force: true }); } catch (_) { /* ignore */ }
+  const markerPs = marker.replace(/'/g, "''");
+  const winDir = 'C:\\tmp\\it\'s "quoted" $([System.IO.File]::WriteAllText(\'' + markerPs + '\',\'pwned\')) %FOO% & calc `tick\\data dir';
   stubHost.platform = 'win32';
   stubHost.dataDir = winDir;
+  stubHost.writes.length = 0;
   const winResult = terminalCommand.buildTerminalLogCommand();
   assert.equal(winResult.ok, true);
   const winScript = winDir + '\\files\\logs\\open-terminal-logs.ps1';
+  const winDiag = winDir + '\\files\\logs\\diagnostics.log';
   assert.equal(winResult.scriptPath, winScript);
   assert.equal(winResult.command,
-    'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File "C:\\tmp\\a\\" & calc\\data dir\\files\\logs\\open-terminal-logs.ps1"');
+    'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ' + psQuote(winScript));
   assert.equal(winResult.argv.at(-1), winScript);
+  assert.ok(winResult.command.includes("-File '"), 'Windows 命令应使用 PowerShell 单引号字面量');
+  assert.ok(!winResult.command.includes('-File "'), 'Windows 命令不应使用可展开的双引号');
+  assert.ok(stubHost.writes[0].data.includes('$diag = ' + psQuote(winDiag)), '脚本内诊断日志路径也应安全引用');
 
-  // 以反斜杠结尾的脚本路径：末尾反斜杠需要翻倍，避免吃掉结束引号。
-  const trailing = terminalCommand.buildTerminalLogSpec('win32', 'C:\\a b\\');
-  assert.equal(trailing.ok, true);
-  assert.ok(trailing.command.endsWith('\\\\"'), '末尾反斜杠应翻倍后再闭合双引号');
+  // 非交互 PowerShell 实际求值：路径作为单个字面量传入，且不会执行 $() 子表达式。
+  const psProbe = spawnSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-Command', '$PSVersionTable.PSVersion.ToString()',
+  ], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  if (psProbe.error || psProbe.status !== 0) {
+    t.diagnostic('当前环境无法运行 powershell.exe，跳过实际 PowerShell 求值：' +
+      (psProbe.error ? psProbe.error.message : psProbe.stderr));
+  } else {
+    try {
+      const prefix = 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ';
+      const spec = terminalCommand.buildTerminalLogSpec('win32', winScript);
+      assert.ok(spec.command.startsWith(prefix));
+      const quotedArg = spec.command.slice(prefix.length);
+      const evalResult = spawnSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        '& { param($p) [System.Console]::Out.Write($p) } ' + quotedArg,
+      ], { encoding: 'utf8', timeout: 15000, windowsHide: true });
+      assert.equal(evalResult.status, 0, evalResult.stderr || (evalResult.error && evalResult.error.message) || 'powershell 求值失败');
+      assert.equal(evalResult.stdout, winScript, 'PowerShell 应把路径原样作为单个参数传入');
+      assert.equal(existsSync(marker), false, 'PowerShell 不应执行路径中的 $() 子表达式');
+    } finally {
+      try { rmSync(marker, { force: true }); } catch (_) { /* ignore */ }
+    }
+  }
 
   assert.equal(terminalCommand.buildTerminalLogSpec('freebsd', '/tmp/x').ok, false);
   assert.equal(terminalCommand.buildTerminalLogSpec('linux', '').error, '无法确定终端脚本路径');
@@ -129,12 +158,12 @@ test('logcmd 原生终端计划运行 shared/terminal-command.js 生成的同一
 
   const winSpec = terminalCommand.buildTerminalLogSpec('win32', 'C:\\data dir\\files\\logs\\open-terminal-logs.ps1');
   const winPlan = planTerminalWindow('win32', { argv: winSpec.argv, cwd: tmpdir() });
-  assert.equal(winPlan.cmd, 'cmd.exe');
-  const winCommand = winPlan.args.at(-1);
-  assert.ok(winCommand.includes(psQuote('powershell.exe')));
-  assert.ok(winCommand.includes(psQuote('-NoLogo')));
-  assert.ok(winCommand.includes(psQuote('-File')));
-  assert.ok(winCommand.includes(psQuote(winSpec.scriptPath)));
+  assert.equal(winPlan.cmd, 'powershell.exe');
+  assert.deepEqual(winPlan.args, ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', winSpec.scriptPath]);
+  assert.equal(winPlan.fallbacks.length, 1);
+  assert.equal(winPlan.fallbacks[0].cmd, 'pwsh.exe');
+  assert.deepEqual(winPlan.fallbacks[0].args, winPlan.args);
+  assert.doesNotMatch(JSON.stringify(winPlan), /cmd\.exe|-Command|"start"/);
 
   const linuxSpec = terminalCommand.buildTerminalLogSpec('linux', '/home/a b/files/logs/open-terminal-logs.sh');
   const linuxPlan = planTerminalWindow('linux', { argv: linuxSpec.argv, cwd: tmpdir() });
@@ -144,6 +173,69 @@ test('logcmd 原生终端计划运行 shared/terminal-command.js 生成的同一
   const macPlan = planTerminalWindow('darwin', { argv: macSpec.argv, cwd: tmpdir() });
   assert.equal(macPlan.cmd, 'osascript');
   assert.ok(macPlan.args.at(-1).includes('exec ' + shQuote('sh') + ' ' + shQuote(macSpec.scriptPath)));
+});
+
+function fakeChild(outcome) {
+  const child = new EventEmitter();
+  child.unref = () => {};
+  queueMicrotask(() => {
+    if (outcome === 'error') {
+      child.emit('error', Object.assign(new Error('spawn ENOENT'), { code: 'ENOENT' }));
+    } else {
+      child.emit('spawn');
+    }
+  });
+  return child;
+}
+
+test('logcmd Windows 直接 spawn PowerShell，失败时回退 pwsh，全部失败可返回手动命令', async () => {
+  const { planTerminalWindow, launchTerminalPlan } = await import(LOGCMD_URL);
+  const scriptPath = "C:\\data $() %FOO% & 'q'\\files\\logs\\open-terminal-logs.ps1";
+  const spec = terminalCommand.buildTerminalLogSpec('win32', scriptPath);
+  const plan = planTerminalWindow('win32', { argv: spec.argv, cwd: tmpdir() });
+  assert.equal(plan.cmd, 'powershell.exe');
+  assert.equal(plan.fallbacks[0].cmd, 'pwsh.exe');
+
+  // 首选 powershell.exe 失败（例如 ENOENT），应真实尝试 pwsh.exe 并成功。
+  const calls = [];
+  const launched = await launchTerminalPlan(plan, {
+    cwd: tmpdir(),
+    timeoutMs: 100,
+    spawnImpl: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return fakeChild(calls.length === 1 ? 'error' : 'spawn');
+    },
+  });
+  assert.equal(launched.ok, true);
+  assert.equal(launched.attempt.via, 'PowerShell (pwsh)');
+  assert.deepEqual(launched.tried, ['PowerShell', 'PowerShell (pwsh)']);
+  assert.equal(launched.failures.length, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].cmd, 'powershell.exe');
+  assert.equal(calls[1].cmd, 'pwsh.exe');
+  for (const call of calls) {
+    assert.deepEqual(call.args, ['-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', scriptPath]);
+    assert.equal(call.opts.detached, true);
+    assert.equal(call.opts.stdio, 'ignore');
+    assert.equal(call.opts.windowsHide, false);
+    assert.equal(call.opts.cwd, tmpdir());
+  }
+
+  // 两个候选都失败：返回失败列表，路由据此回传与右键相同的 command。
+  const failedCalls = [];
+  const failed = await launchTerminalPlan(plan, {
+    cwd: tmpdir(),
+    timeoutMs: 100,
+    spawnImpl: (cmd, args, opts) => {
+      failedCalls.push({ cmd, args, opts });
+      return fakeChild('error');
+    },
+  });
+  assert.equal(failed.ok, false);
+  assert.deepEqual(failed.tried, ['PowerShell', 'PowerShell (pwsh)']);
+  assert.equal(failed.failures.length, 2);
+  assert.equal(failedCalls.length, 2);
+  assert.ok(failedCalls.every((call) => call.cmd !== 'cmd.exe' && call.cmd !== 'cmd'));
 });
 
 test('控制台 /api/debug/logs 无可用终端时返回与右键菜单一致的 command/scriptPath', { timeout: 20000 }, async (t) => {
@@ -229,20 +321,28 @@ test('控制台 /api/debug/logs 无可用终端时返回与右键菜单一致的
 test('控制台与右键共用终端命令，前端保留复制兜底且 9 个 locale 文案一致', () => {
   const serverSrc = readFileSync(path.join(ROOT, 'console', 'server.mjs'), 'utf8');
   assert.match(serverSrc, /import \{ buildTerminalLogCommand \} from '\.\.\/shared\/terminal-command\.js';/);
+  assert.match(serverSrc, /import \{ launchTerminalPlan, planTerminalWindow \} from '\.\/logcmd\.mjs';/);
   assert.match(serverSrc, /const terminal = buildTerminalLogCommand\(\);/);
   assert.match(serverSrc, /argv: terminal\.argv/);
+  assert.match(serverSrc, /await launchTerminalPlan\(plan, \{ cwd: tmpdir\(\) \}\)/);
   assert.match(serverSrc, /command: terminal\.command/);
-  assert.doesNotMatch(serverSrc, /logtail|LOGTAIL_SCRIPT|manualCommand|HOST_LOG_FILE/);
+  assert.doesNotMatch(serverSrc, /logtail|LOGTAIL_SCRIPT|manualCommand|HOST_LOG_FILE|node:child_process|\bspawn\(/);
   assert.equal(existsSync(path.join(ROOT, 'console', 'logtail.mjs')), false, '旧 logtail.mjs 应已删除');
 
   const logcmdSrc = readFileSync(path.join(ROOT, 'console', 'logcmd.mjs'), 'utf8');
-  assert.doesNotMatch(logcmdSrc, /logtail|manualCommand|winQuote/);
+  assert.doesNotMatch(logcmdSrc, /logtail|manualCommand|winQuote|cmd\.exe|-Command/);
+  assert.match(logcmdSrc, /export async function launchTerminalPlan/);
+  assert.match(logcmdSrc, /cmd: 'powershell\.exe'/);
+  assert.match(logcmdSrc, /cmd: 'pwsh\.exe'/);
 
   const html = readFileSync(path.join(ROOT, 'console', 'index.html'), 'utf8');
+  assert.match(html, /终端窗口只跟踪插件诊断日志（diagnostics\.log）/);
+  assert.doesNotMatch(html, /宿主日志|mygo|artwork|app\.log|logtail/);
   assert.match(html, /api\('\/api\/debug\/logs', \{ method: 'POST'/);
   assert.match(html, /const command = err && err\.data && err\.data\.command;/);
   assert.match(html, /copyPlainText\(command\)/);
   assert.match(html, /没有找到可用终端，已复制手动命令/);
+  assert.match(html, /Windows 请粘贴到 PowerShell 运行/);
   assert.match(html, /\$\('#btn-logs'\)\?\.addEventListener\('click', openLogTerminal\)/);
   assert.match(html, /\$\('#btn-diag-terminal'\)\?\.addEventListener\('click', openLogTerminal\)/);
 
@@ -254,5 +354,6 @@ test('控制台与右键共用终端命令，前端保留复制兜底且 9 个 l
     const map = JSON.parse(readFileSync(path.join(ROOT, 'locales', name + '.json'), 'utf8'));
     assert.equal(typeof map['复制终端命令'], 'string', name + ' 缺少 复制终端命令');
     assert.equal(typeof map['已复制终端命令，粘贴到终端运行即可'], 'string', name + ' 缺少 已复制终端命令 文案');
+    assert.match(map['已复制终端命令，粘贴到终端运行即可'], /PowerShell/, name + ' 文案应提示 Windows 使用 PowerShell');
   }
 });
