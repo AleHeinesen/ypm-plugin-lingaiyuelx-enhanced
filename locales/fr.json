@@ -22,6 +22,8 @@
   "QQ音乐登录已失效，请重新登录": "Votre session QQ Music a expiré. Reconnectez-vous",
   "QQ音乐请求失败（{code}）：{message}": "Échec de la requête QQ Music ({code}) : {message}",
   "QQ音乐返回了无法识别的响应，请稍后重试": "QQ Music a renvoyé une réponse non reconnue. Réessayez plus tard",
+  "QQ音乐音频验证超时，请稍后重试": "La vérification audio de QQ Music a expiré. Réessayez plus tard.",
+  "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music a renvoyé un format audio non valide. Réessayez plus tard.",
   "QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试": "QQ Music a renvoyé une adresse audio non prise en charge. Mettez le plugin à jour ou réessayez plus tard",
   "QQ音乐音频验证超时，请稍后重试": "La vérification audio de QQ Music a expiré. Réessayez plus tard",
   "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music a renvoyé un format audio invalide. Réessayez plus tard",

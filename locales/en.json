@@ -22,6 +22,8 @@
   "QQ音乐登录已失效，请重新登录": "Your QQ Music session has expired. Sign in again",
   "QQ音乐请求失败（{code}）：{message}": "QQ Music request failed ({code}): {message}",
   "QQ音乐返回了无法识别的响应，请稍后重试": "QQ Music returned an unrecognized response. Try again later",
+  "QQ音乐音频验证超时，请稍后重试": "The QQ Music audio check timed out. Try again later.",
+  "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music returned an invalid audio format. Try again later.",
   "QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试": "QQ Music returned an unsupported audio URL. Update the plugin or try again later",
   "QQ音乐音频验证超时，请稍后重试": "The QQ Music audio check timed out. Try again later.",
   "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music returned an invalid audio format. Try again later.",
