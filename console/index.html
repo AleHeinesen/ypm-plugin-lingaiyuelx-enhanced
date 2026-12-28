@@ -734,7 +734,7 @@
         <div class="settings-foot">
           <button id="btn-diag" class="primary sm" type="button">查看插件诊断</button>
           <button id="btn-logs" class="ghost sm" type="button">在终端查看日志</button>
-          <span class="meta">诊断弹窗显示插件控制台输出；终端窗口同时跟踪插件诊断与宿主日志（过滤 mygo / artwork 噪声）</span>
+          <span class="meta">诊断弹窗显示插件控制台输出；终端窗口只跟踪插件诊断日志（diagnostics.log）</span>
         </div>
         <details class="sys-details"><summary>系统信息</summary><dl id="sys-info" class="sys-info"></dl></details>
       </div>
@@ -4771,7 +4771,8 @@ async function openLogTerminal(event) {
     const command = err && err.data && err.data.command;
     if (command) {
       const ok = await copyPlainText(command);
-      toast(ok ? '没有找到可用终端，已复制手动命令到剪贴板' : '没有找到可用终端：' + err.message);
+      const winHint = /^powershell\.exe\b/i.test(command) ? '（Windows 请粘贴到 PowerShell 运行）' : '';
+      toast(ok ? '没有找到可用终端，已复制手动命令到剪贴板' + winHint : '没有找到可用终端：' + err.message);
     } else {
       toast((err && err.message) || '打开失败');
     }

@@ -5,13 +5,12 @@
 // 插件能访问 127.0.0.1（已实测），所以把账号管理搬到本地网页，直接读写插件的 storage.json。
 import http from 'node:http';
 import { tmpdir } from 'node:os';
-import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
-import { manualCommand, planTerminalWindow } from './logcmd.mjs';
+import { launchTerminalPlan, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
 import { bulkBackendAction, bulkSharedBackendsAction, bulkAllBackendAction, validateEvaluationBackends, applyEvaluationResultAction, CROSS_SOURCE_BULK_ACTIONS, normalizeCrossSourceBulkAction } from './backends.mjs';
 import { summarizeSharedBackends } from '../shared/lx-backends.js';
@@ -22,6 +21,7 @@ import { cleanErrorText } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
 import { createDownloadManager, validateDownloadDirInput, ensureDownloadDir } from './download-manager.mjs';
 import { createProbeLogger } from './probe-log.mjs';
+import { buildTerminalLogCommand } from '../shared/terminal-command.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -96,8 +96,6 @@ const ROOT = cleanDir(process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromDat
 const DATA_DIR = explicitDataDir || path.join(ROOT, 'plugin-data', PLUGIN_ID);
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const DIAG_LOG_FILE = path.join(DATA_DIR, 'files', 'logs', 'diagnostics.log');
-const HOST_LOG_FILE = path.join(ROOT, 'logs', 'app.log');
-const LOGTAIL_SCRIPT = path.join(HERE, 'logtail.mjs');
 
 // 由插件启动时传入 --parent <pid>：父进程没了就自己退出，
 // 避免宿主异常结束留下孤儿进程占着端口。
@@ -946,70 +944,41 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((url.pathname === '/api/debug/logs' || url.pathname === '/api/debug/terminal') && req.method === 'POST') {
-      // 在三平台原生终端里运行 logtail.mjs，同时跟踪插件诊断日志与过滤后的宿主 app.log。
-      const argv = [process.execPath, LOGTAIL_SCRIPT, '--diag', DIAG_LOG_FILE, '--host', HOST_LOG_FILE];
-      const plan = planTerminalWindow(process.platform, {
-        argv,
-        title: '小林的音源扩展 · 终端日志',
+      // 与播放页右键「复制终端命令」共用 shared/terminal-command.js：
+      // 写入同一份 open-terminal-logs 脚本，并生成完全一致的终端命令。
+      const terminal = buildTerminalLogCommand();
+      if (!terminal.ok) {
+        return json(res, 500, { ok: false, error: terminal.error || '无法生成终端命令' });
+      }
+      const plan = planTerminalWindow(terminal.platform, {
+        argv: terminal.argv,
         // 工作目录放临时目录：放插件目录会占着 console/ 子目录，
         // 卸载时删不干净，残留空目录会被宿主当成缺 plugin.json 的坏插件。
         cwd: tmpdir(),
       });
-      const attempts = [plan, ...(plan.fallbacks || [])];
-      const failures = [];
+      const launched = await launchTerminalPlan(plan, { cwd: tmpdir() });
 
-      for (const attempt of attempts) {
-        const started = await new Promise((resolve) => {
-          let settled = false;
-          let child;
-          try {
-            child = spawn(attempt.cmd, attempt.args, {
-              detached: true,
-              stdio: 'ignore',
-              windowsHide: false,
-              cwd: attempt.cwd || tmpdir(),
-            });
-          } catch (e) {
-            return resolve({ ok: false, error: e && e.message ? e.message : String(e) });
-          }
-          child.once('error', (e) => {
-            if (settled) return;
-            settled = true;
-            resolve({ ok: false, error: e && e.message ? e.message : String(e) });
-          });
-          child.once('spawn', () => {
-            if (settled) return;
-            settled = true;
-            child.unref();
-            resolve({ ok: true });
-          });
-          // 兜底：个别平台不给 spawn 事件，等待 1 秒仍无报错就当已启动
-          const timer = setTimeout(() => {
-            if (settled) return;
-            settled = true;
-            child.unref();
-            resolve({ ok: true });
-          }, 1000);
-          if (typeof timer.unref === 'function') timer.unref();
+      if (launched.ok) {
+        const files = [
+          { label: '插件诊断', path: DIAG_LOG_FILE, exists: existsSync(DIAG_LOG_FILE) },
+        ];
+        log('已在终端打开日志窗口（' + launched.attempt.via + '）：插件诊断日志');
+        return json(res, 200, {
+          ok: true,
+          via: launched.attempt.via,
+          command: terminal.command,
+          scriptPath: terminal.scriptPath,
+          files,
         });
-
-        if (started.ok) {
-          const files = [
-            { label: '插件诊断', path: DIAG_LOG_FILE, exists: existsSync(DIAG_LOG_FILE) },
-            { label: '宿主日志', path: HOST_LOG_FILE, exists: existsSync(HOST_LOG_FILE) },
-          ];
-          log('已在终端打开日志窗口（' + attempt.via + '）：插件诊断 + 宿主日志');
-          return json(res, 200, { ok: true, via: attempt.via, files });
-        }
-        failures.push(attempt.via + ': ' + started.error);
       }
 
-      const command = manualCommand(process.platform, { argv });
       return json(res, 500, {
-        error: '没有找到可用终端，可手动运行：' + command,
-        command,
-        tried: attempts.map((a) => a.via),
-        failures,
+        ok: false,
+        error: '没有找到可用终端，可手动运行：' + terminal.command,
+        command: terminal.command,
+        scriptPath: terminal.scriptPath,
+        tried: launched.tried,
+        failures: launched.failures,
       });
     }
 

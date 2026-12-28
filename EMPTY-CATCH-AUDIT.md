@@ -147,7 +147,7 @@
 | `shared/notice.js:31` | 读不到设置时用默认规则 |
 | `shared/notice.js:115` | 提示记忆读取失败不影响播放 |
 | `shared/notice.js:128` | 提示记忆写入失败不影响播放 |
-| `shared/terminal-command.js:39` | 保留原样 |
+| `shared/terminal-command.js:42` | 保留原样 |
 | `providers/netease/api.js:37` | 老宿主没有缓存失效接口时忽略 |
 | `providers/netease/api.js:67` | 失效标记清理失败不影响返回 |
 | `providers/netease/api.js:75` | 失效标记失败不影响退出 |
@@ -163,8 +163,6 @@
 | `console/host-shim.mjs:183` | 已关闭 |
 | `console/host-shim.mjs:190` | 已结束 |
 | `console/host-shim.mjs:205` | 已结束 |
-| `console/logtail.mjs:48` | 终端关闭时退出 |
-| `console/logtail.mjs:66` | 忽略 |
 | `console/server.mjs:127` | 落盘失败不影响主流程 |
 | `console/server.mjs:141` | 忽略 |
 | `console/server.mjs:372` | 账号表损坏时忽略 |

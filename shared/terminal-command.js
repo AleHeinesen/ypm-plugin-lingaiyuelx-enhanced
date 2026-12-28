@@ -26,8 +26,8 @@ function trimEnd(value) {
   return String(value || '').replace(/[\\/]+$/, '');
 }
 
-function joinPath(base, ...parts) {
-  const sep = currentPlatform() === 'win32' ? '\\' : '/';
+function joinPath(platform, base, ...parts) {
+  const sep = normalizeHostPlatform(platform) === 'win32' ? '\\' : '/';
   const root = trimEnd(base).replace(/[\\/]+/g, sep);
   const tail = parts
     .map((part) => String(part).replace(/^[\\/]+|[\\/]+$/g, '').replace(/[\\/]+/g, sep))
@@ -35,15 +35,16 @@ function joinPath(base, ...parts) {
   return [root, ...tail].join(sep);
 }
 
-function fileUrlToPath(url) {
+function fileUrlToPath(url, platform) {
   const text = String(url || '');
   if (!/^file:\/\//i.test(text)) return '';
   let rest = text.slice(7);
   try { rest = decodeURIComponent(rest); } catch (_) { /* 保留原样 */ }
   if (/^\/[A-Za-z]:\//.test(rest)) rest = rest.slice(1);
-  return currentPlatform() === 'win32' ? rest.replace(/\//g, '\\') : rest;
+  return normalizeHostPlatform(platform) === 'win32' ? rest.replace(/\//g, '\\') : rest;
 }
 
+// PowerShell 单引号字面量：$、反引号、%、&、双引号均不展开，单引号按 PowerShell 规则双写。
 function psQuote(value) {
   return "'" + String(value).replace(/'/g, "''") + "'";
 }
@@ -52,9 +53,9 @@ function shQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
 
-function logPaths(api) {
+function logPaths(api, platform) {
   const dataDir = trimEnd(api?.dataDir);
-  const diag = dataDir ? joinPath(dataDir, 'files', 'logs', 'diagnostics.log') : '';
+  const diag = dataDir ? joinPath(platform, dataDir, 'files', 'logs', 'diagnostics.log') : '';
   return { diag };
 }
 
@@ -159,13 +160,37 @@ export function buildUnixLogScript(paths) {
   ].join('\n');
 }
 
+/**
+ * 由平台与脚本路径生成右键菜单/控制台共用的结构化终端命令。
+ * @param {'win32'|'darwin'|'linux'|string} platform
+ * @param {string} scriptPath
+ */
+export function buildTerminalLogSpec(platform, scriptPath) {
+  const normalized = normalizeHostPlatform(platform);
+  if (!['win32', 'darwin', 'linux'].includes(normalized)) return { ok: false, error: '暂不支持当前系统' };
+  const target = String(scriptPath || '');
+  if (!target) return { ok: false, error: '无法确定终端脚本路径' };
+  const isWindows = normalized === 'win32';
+  const scriptName = isWindows ? 'logs/open-terminal-logs.ps1' : 'logs/open-terminal-logs.sh';
+  const argv = isWindows
+    ? ['powershell.exe', '-NoLogo', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', target]
+    : ['sh', target];
+  // Windows 右键命令按 PowerShell 语法复制：单引号字面量可避免双引号内 $() 展开与
+  // 反引号/&/%VAR% 二次解析；控制台通过隐藏 PowerShell 启动器（环境变量 JSON 传参 + Start-Process）
+  // 使用同一 argv 打开可见窗口，不经过 shell/cmd 拼接。
+  const command = isWindows
+    ? 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File ' + psQuote(target)
+    : 'sh ' + shQuote(target);
+  return { ok: true, platform: normalized, isWindows, scriptName, scriptPath: target, argv, command };
+}
+
 export function buildTerminalLogCommand() {
   const api = hostApi();
   if (!api) return { ok: false, error: '宿主环境不可用' };
   const platform = currentPlatform();
   if (!['win32', 'darwin', 'linux'].includes(platform)) return { ok: false, error: '暂不支持当前系统' };
   if (!api.files || typeof api.files.write !== 'function') return { ok: false, error: '当前宿主不支持文件写入' };
-  const paths = logPaths(api);
+  const paths = logPaths(api, platform);
   if (!paths.diag) return { ok: false, error: '无法确定日志目录' };
   const isWindows = platform === 'win32';
   const scriptName = isWindows ? 'logs/open-terminal-logs.ps1' : 'logs/open-terminal-logs.sh';
@@ -177,11 +202,9 @@ export function buildTerminalLogCommand() {
     return { ok: false, error: '写入终端脚本失败：' + (e?.message || e) };
   }
   let scriptPath = '';
-  if (api.dataDir) scriptPath = joinPath(api.dataDir, 'files', scriptName);
-  if (!scriptPath) scriptPath = fileUrlToPath(savedUrl);
-  if (!scriptPath) return { ok: false, error: '无法确定终端脚本路径' };
-  const command = isWindows
-    ? 'powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File "' + scriptPath.replace(/"/g, '\\"') + '"'
-    : 'sh ' + shQuote(scriptPath);
-  return { ok: true, command, scriptPath };
+  if (api.dataDir) scriptPath = joinPath(platform, api.dataDir, 'files', scriptName);
+  if (!scriptPath) scriptPath = fileUrlToPath(savedUrl, platform);
+  const spec = buildTerminalLogSpec(platform, scriptPath);
+  if (!spec.ok) return spec;
+  return { ...spec, ok: true };
 }
