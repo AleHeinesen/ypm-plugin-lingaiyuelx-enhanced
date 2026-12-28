@@ -315,89 +315,229 @@ const neteaseComment = (id, extra = {}) => ({
   ...extra,
 });
 
-runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、new 排序与字段', async () => {
-  reset(async (call) => {
-    if (call.path === '/api/v2/resource/comments') {
-      const { pageNo, sortType, cursor } = call.data;
-      return {
-        data: {
-          comments: [neteaseComment(pageNo * 100 + sortType)],
-          totalCount: 45,
-          hasMore: pageNo < 3,
-          cursor: `server-${pageNo}-${sortType}-${cursor || ''}`,
-        },
-      };
-    }
-    return { code: 200 };
-  });
+const neteaseCommentIds = (start, count = 20) => Array.from({ length: count }, (_, i) => start + i);
+const neteaseCommentsPage = (ids, { total = 1969751, hasMore = true, cursor = '' } = {}) => ({
+  data: {
+    comments: ids.map((id) => neteaseComment(id)),
+    totalCount: total,
+    hasMore,
+    cursor,
+    sortType: 2,
+  },
+});
 
-  // index 默认 sort = hot，默认走 sortType=2。
+// 按真实接口行为模拟：pageNo=1 才忽略 cursor；pageNo>1 必须带上一页 cursor，否则 400。
+const neteaseCommentRoute = (call) => {
+  if (call.path !== '/api/v2/resource/comments') return { code: 200 };
+  const { pageNo, sortType, cursor } = call.data;
+  const page = Number(pageNo) || 1;
+  if (page > 1 && !cursor) return { code: 400, message: '参数错误' };
+  if (sortType === 2) {
+    if (page === 1) return neteaseCommentsPage(neteaseCommentIds(100), { cursor: 'normalHot#20', hasMore: true });
+    if (cursor === 'normalHot#20') return neteaseCommentsPage(neteaseCommentIds(200), { cursor: 'normalHot#40', hasMore: true });
+    if (cursor === 'normalHot#40') return neteaseCommentsPage(neteaseCommentIds(300), { cursor: 'normalHot#110', hasMore: true });
+    if (cursor === 'normalHot#110') return neteaseCommentsPage(neteaseCommentIds(400), { cursor: 'normalHot#130', hasMore: false });
+    return { code: 400, message: '参数错误' };
+  }
+  if (page === 1) return neteaseCommentsPage(neteaseCommentIds(500), { cursor: '1700000000020', hasMore: true });
+  if (cursor === '1700000000020') return neteaseCommentsPage(neteaseCommentIds(520), { cursor: '1700000000010', hasMore: true });
+  if (cursor === '1700000000010') return neteaseCommentsPage(neteaseCommentIds(540), { cursor: '1700000000000', hasMore: false });
+  return { code: 400, message: '参数错误' };
+};
+
+runCase('网易云评论：真实 cursor 形态、热门/最新 offset 多页、cursor 兼容与字段', async () => {
+  reset(neteaseCommentRoute);
+
+  // index 默认 sort = hot，默认走 sortType=2，首页带真实字段。
   const first = await root.comments({ id: '1001' });
-  assert.equal(first.comments.length, 1);
+  assert.equal(first.comments.length, 20);
   const firstCall = neteaseCall('/api/v2/resource/comments');
   assert.equal(firstCall.data.sortType, 2);
   assert.equal(firstCall.data.pageNo, 1);
   assert.equal(firstCall.data.pageSize, 20);
   assert.equal(firstCall.data.threadId, 'R_SO_4_1001');
   assert.equal(firstCall.data.cursor, undefined);
+  assert.equal(first.total, 1969751);
   assert.equal(first.more, true);
-  assert.equal(first.cursor, '2:server-1-2-');
+  assert.equal(first.cursor, '2:normalHot#20');
   assert.deepEqual(first.sorts, ['hot', 'new']);
 
   const c = first.comments[0];
-  assert.equal(c.id, '102');
-  assert.equal(c.text, '评论102');
-  assert.equal(c.user.name, '用户102');
+  assert.equal(c.id, '100');
+  assert.equal(c.text, '评论100');
+  assert.equal(c.user.name, '用户100');
   assert.equal(c.likes, 3);
-  assert.equal(c.replyTo.id, '101');
-  assert.equal(c.replyTo.user.name, '用户101');
+  assert.equal(c.replyTo.id, '99');
+  assert.equal(c.replyTo.user.name, '用户99');
   assert.equal('replyCount' in c, false, '不再返回宿主不使用的 replyCount');
   assert.equal('location' in c, false, '不再返回宿主不使用的 location');
   assert.equal('replies' in c, false, '不再返回嵌套 replies');
 
-  // 热门 cursor 续页：pageNo=2，继续 sortType=2。
+  // 宿主只传 offset：热门第二页必须带上一页服务端 cursor，pageNo>1。
   calls.length = 0;
-  const second = await netease.comments({ id: '1001', sort: 'hot', cursor: first.cursor });
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.pageNo, 2);
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 2);
-  assert.equal(second.cursor, '3:server-2-2-');
+  const hot2 = await netease.comments({ id: '1001', sort: 'hot', offset: 20 });
+  let last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 2);
+  assert.equal(last.data.sortType, 2);
+  assert.equal(last.data.cursor, 'normalHot#20');
+  assert.equal(hot2.comments[0].id, '200');
+  assert.equal(hot2.cursor, '3:normalHot#40');
 
-  // offset 兼容：offset=20 -> pageNo=2。
+  // 热门服务端 cursor 会跳号（#40 -> #110），必须继续链式使用响应返回的 cursor。
+  const hot3 = await netease.comments({ id: '1001', sort: 'hot', offset: 40 });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 3);
+  assert.equal(last.data.cursor, 'normalHot#40');
+  assert.equal(hot3.comments[0].id, '300');
+  assert.equal(hot3.more, true);
+  assert.equal(hot3.cursor, '4:normalHot#110');
+  const hot4 = await netease.comments({ id: '1001', sort: 'hot', offset: 60 });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 4);
+  assert.equal(last.data.cursor, 'normalHot#110');
+  assert.equal(hot4.comments[0].id, '400');
+  assert.equal(hot4.more, false);
+
+  // cursor 兼容：显式传回 encoded cursor 仍能从对应页续翻。
   calls.length = 0;
-  await netease.comments({ id: '1001', sort: 'hot', offset: 20 });
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.pageNo, 2);
+  const hotCursor = await netease.comments({ id: '1001', sort: 'hot', cursor: first.cursor });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 2);
+  assert.equal(last.data.sortType, 2);
+  assert.equal(last.data.cursor, 'normalHot#20');
+  assert.equal(hotCursor.comments[0].id, '200');
+  assert.equal(hotCursor.cursor, '3:normalHot#40');
 
   // 推荐排序不再支持，回落热门 sortType=2。
   calls.length = 0;
   await netease.comments({ id: '1001', sort: 'recommend' });
   assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 2);
 
-  // 最新排序 sortType=3，第二页带服务端 cursor。
+  // 最新第一页不带 cursor，返回时间戳 cursor。
   calls.length = 0;
-  await netease.comments({ id: '1001', sort: 'new', cursor: '2:new-cursor' });
-  const newest = neteaseCall('/api/v2/resource/comments');
-  assert.equal(newest.data.sortType, 3);
-  assert.equal(newest.data.pageNo, 2);
-  assert.equal(newest.data.cursor, 'new-cursor');
+  const newFirst = await netease.comments({ id: '1001', sort: 'new' });
+  assert.equal(newFirst.comments[0].id, '500');
+  assert.equal(newFirst.more, true);
+  assert.equal(newFirst.cursor, '2:1700000000020');
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.sortType, 3);
+  assert.equal(last.data.pageNo, 1);
+  assert.equal(last.data.cursor, undefined);
 
-  // 最新第一页不带 cursor。
+  // 最新按 offset 续页：pageNo 递增，cursor 用上一页返回的时间戳。
+  const newSecond = await netease.comments({ id: '1001', sort: 'new', offset: 20 });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.sortType, 3);
+  assert.equal(last.data.pageNo, 2);
+  assert.equal(last.data.cursor, '1700000000020');
+  assert.equal(newSecond.comments[0].id, '520');
+  assert.equal(newSecond.cursor, '3:1700000000010');
+
+  const newThird = await netease.comments({ id: '1001', sort: 'new', offset: 40 });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 3);
+  assert.equal(last.data.cursor, '1700000000010');
+  assert.equal(newThird.comments[0].id, '540');
+  assert.equal(newThird.more, false);
+  assert.equal(newThird.cursor, '');
+
+  // 最新显式 cursor 兼容。
   calls.length = 0;
-  await netease.comments({ id: '1001', sort: 'new' });
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.pageNo, 1);
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.cursor, undefined);
+  const newExplicit = await netease.comments({ id: '1001', sort: 'new', cursor: '2:1700000000020' });
+  last = neteaseCall('/api/v2/resource/comments');
+  assert.equal(last.data.pageNo, 2);
+  assert.equal(last.data.cursor, '1700000000020');
+  assert.equal(newExplicit.comments[0].id, '520');
 });
 
-runCase('网易云评论：接口失败/未登录错误语义明确', async () => {
+runCase('网易云评论：冷缓存 offset 重放、空页/失效 cursor 终止、错误语义明确', async () => {
   reset(async (call) => {
-    if (call.path === '/api/v2/resource/comments') {
-      if (call.data.threadId === 'R_SO_4_301') return { code: 301, message: '需要登录' };
-      if (call.data.threadId === 'R_SO_4_500') return { code: 500, message: 'boom' };
-      return { data: { comments: [], totalCount: 0, hasMore: false } };
+    if (call.path !== '/api/v2/resource/comments') return { code: 200 };
+    const { threadId, pageNo, sortType, cursor } = call.data;
+    const page = Number(pageNo) || 1;
+    if (threadId === 'R_SO_4_301') return { code: 301, message: '需要登录' };
+    if (threadId === 'R_SO_4_500') return { code: 500, message: 'boom' };
+    if (page > 1 && !cursor) return { code: 400, message: '参数错误' };
+    if (threadId === 'R_SO_4_900') {
+      if (page === 1) return neteaseCommentsPage(neteaseCommentIds(900), { total: 40, cursor: 'c1', hasMore: true });
+      if (cursor === 'c1') return neteaseCommentsPage(neteaseCommentIds(920), { total: 40, cursor: 'c2', hasMore: false });
+      return { code: 400, message: '参数错误' };
     }
-    return { code: 200 };
+    if (threadId === 'R_SO_4_700') return neteaseCommentsPage([], { total: 0, cursor: '', hasMore: false });
+    if (threadId === 'R_SO_4_800') {
+      if (page === 1) return neteaseCommentsPage(neteaseCommentIds(800), { total: 21, cursor: 'next-empty', hasMore: true });
+      return neteaseCommentsPage([], { total: 21, cursor: '0', hasMore: false });
+    }
+    if (threadId === 'R_SO_4_600') {
+      if (page === 1) return neteaseCommentsPage(neteaseCommentIds(600), { total: 50, cursor: 'expired', hasMore: true });
+      return { code: 400, message: '参数错误' };
+    }
+    if (threadId === 'R_SO_4_950') {
+      if (page === 1) return neteaseCommentsPage(neteaseCommentIds(900), { total: 40, cursor: 'n1', hasMore: true });
+      if (cursor === 'n1') return neteaseCommentsPage(neteaseCommentIds(920), { total: 40, cursor: 'n2', hasMore: false });
+      return { code: 400, message: '参数错误' };
+    }
+    return neteaseCommentsPage(neteaseCommentIds(1), { total: 1, cursor: '', hasMore: false });
   });
+
+  // 未登录/服务异常必须抛错，不能静默空页或永久加载。
   await assert.rejects(() => netease.comments({ id: '301' }), (e) => e.code === 'signIn');
   await assert.rejects(() => netease.comments({ id: '500' }), (e) => e.code === 'failed');
+
+  // 空评论首页：more=false，cursor 为空。
+  calls.length = 0;
+  const empty = await netease.comments({ id: '700' });
+  assert.equal(empty.comments.length, 0);
+  assert.equal(empty.more, false);
+  assert.equal(empty.cursor, '');
+  assert.equal(calls.filter((c) => c.path === '/api/v2/resource/comments').length, 1);
+
+  // 后续页返回空评论：立即结束，more=false。
+  calls.length = 0;
+  await netease.comments({ id: '800' });
+  const emptyPage = await netease.comments({ id: '800', offset: 20 });
+  assert.equal(emptyPage.comments.length, 0);
+  assert.equal(emptyPage.more, false);
+  assert.equal(emptyPage.total, 21);
+
+  // 失效 cursor 返回 400：按空页终止，保留 total，不抛错卡住宿主。
+  calls.length = 0;
+  await netease.comments({ id: '600' });
+  const stale = await netease.comments({ id: '600', offset: 20 });
+  assert.equal(stale.comments.length, 0);
+  assert.equal(stale.more, false);
+  assert.equal(stale.cursor, '');
+  assert.equal(stale.total, 50);
+
+  // 缺服务端 cursor 的旧 cursor 不请求第 2 页，直接空页结束。
+  calls.length = 0;
+  const staleCursor = await netease.comments({ id: '600', cursor: '2:' });
+  assert.equal(staleCursor.comments.length, 0);
+  assert.equal(staleCursor.more, false);
+  assert.equal(calls.filter((c) => c.path === '/api/v2/resource/comments').length, 0);
+
+  // 冷缓存直接 offset=20：从第一页重放拿到 cursor，再请求第二页。
+  calls.length = 0;
+  const cold = await netease.comments({ id: '900', sort: 'new', offset: 20 });
+  const coldCalls = calls.filter((c) => c.path === '/api/v2/resource/comments');
+  assert.equal(coldCalls.length, 2);
+  assert.equal(coldCalls[0].data.pageNo, 1);
+  assert.equal(coldCalls[0].data.cursor, undefined);
+  assert.equal(coldCalls[1].data.pageNo, 2);
+  assert.equal(coldCalls[1].data.cursor, 'c1');
+  assert.equal(cold.comments[0].id, '920');
+  assert.equal(cold.more, false);
+
+  // 宿主去重后 offset 变小（18 而不是 20）：直接取下一页，不应重复请求第一页造成循环。
+  calls.length = 0;
+  await netease.comments({ id: '950', sort: 'hot' });
+  const dedup = await netease.comments({ id: '950', sort: 'hot', offset: 18 });
+  const dedupCalls = calls.filter((c) => c.path === '/api/v2/resource/comments');
+  assert.equal(dedupCalls.length, 2);
+  assert.equal(dedupCalls[0].data.pageNo, 1);
+  assert.equal(dedupCalls[1].data.pageNo, 2);
+  assert.equal(dedupCalls[1].data.cursor, 'n1');
+  assert.equal(dedup.comments[0].id, '920');
 });
 
 const qqComment = (id, extra = {}) => ({
