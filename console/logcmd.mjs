@@ -1,7 +1,7 @@
 // 跨平台「打开终端窗口运行指定命令」。
 //
-// 控制台通过这里在各平台的原生终端中启动 console/logtail.mjs，
-// 终端窗口同时跟踪插件 diagnostics.log 与过滤后的宿主 app.log。
+// 控制台把 shared/terminal-command.js 生成的结构化 argv（与播放页右键
+// 「复制终端命令」同源）交给这里，在各平台原生终端窗口中启动。
 
 export const LOG_TERMINAL_TITLE = '小林的音源扩展 · 终端日志';
 
@@ -11,10 +11,6 @@ function psQuote(value) {
 
 function shQuote(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
-}
-
-function winQuote(value) {
-  return '"' + String(value).replace(/"/g, '\\"') + '"';
 }
 
 function appleScriptString(value) {
@@ -104,12 +100,4 @@ export function planTerminalWindow(platform, options) {
   ];
   const plans = terminals.map(([cmd, args]) => ({ via: cmd, cmd, args, ...baseCwd }));
   return { ...plans[0], fallbacks: plans.slice(1) };
-}
-
-/** 找不到可用终端时，给用户可以手动粘贴执行的命令 */
-export function manualCommand(platform, options) {
-  const { argv } = normalizeOptions(options);
-  return platform === 'win32'
-    ? argv.map(winQuote).join(' ')
-    : argv.map(shQuote).join(' ');
 }

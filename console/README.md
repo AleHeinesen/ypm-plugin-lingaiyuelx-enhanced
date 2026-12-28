@@ -50,7 +50,6 @@ server.mjs         HTTP 服务 + API
 host-shim.mjs      在 Node 里模拟宿主的 host 全局
 sources.mjs        订阅 liuyunss/LX-source、pdone/lx-music-source、dialen2/lx-music-source、Miao-moe/Lumen-Music-Source 与 hebijunge/musicfree-plugins（六源合一）、平台×音质能力实测与音源评测任务
 logcmd.mjs         跨平台终端启动方案（Windows PowerShell / macOS Terminal / Linux 常见终端）
-logtail.mjs        终端日志跟踪器（合并 diagnostics.log 与过滤后的 app.log）
 index.html         前端（单文件：音源管理 / 音源评测 / 账号与设置）
 启动管理控制台.bat   Windows 手动启动
 启动管理控制台.sh    macOS / Linux 手动启动
@@ -128,14 +127,15 @@ Node shim 每次读写 `storage.json` 前会检查磁盘上的新版本，避免
 - 新版 YesPlayMusic 的插件诊断弹窗把控制台输出、生命周期和调用结果保存在宿主内存，插件没有读取接口，也不会写入 `logs/app.log`
 - 插件通过 `shared/diag-log.js` 接管运行期 `console.log/info/warn/error/debug`：继续转发原宿主诊断，同时把同样的消息写入 `plugin-data/multisource/files/logs/diagnostics.log`，写入按 250ms 合并并截取最近 256 KB
 - 控制台「账号与设置 → 查看插件诊断」通过 `GET /api/debug/diagnostics` 读取该文件，每 1.2 秒刷新，显示行数/字节数，支持复制与 `POST /api/debug/diagnostics/clear` 清空
-- 「在终端查看日志」与诊断弹窗的「终端查看」调用 `POST /api/debug/logs`（别名 `/api/debug/terminal`），在原生终端窗口运行 `console/logtail.mjs`：按时间合并显示插件 `diagnostics.log`（`[插件]`）和过滤后的宿主 `logs/app.log`（`[宿主]`，过滤 `mygo:` / `artwork:` 等噪声），初始最近 200 行，随后每 350ms 跟踪追加；终端内按 `Ctrl+C` 退出
-- 播放页右键「复制终端命令」会生成 PowerShell / sh 日志跟踪脚本并复制运行命令，由用户自行粘贴到终端执行；脚本只增量追加插件诊断日志，不清屏，不依赖 Node，也不需要新增本机程序权限（宿主日志合并视图仍使用控制台的「在终端查看日志」）。
-- 终端启动：Windows 用 `cmd start` 拉起 PowerShell（Windows Terminal 为默认终端时直接进入 WT 标签页）；macOS 用 `osascript` 打开 Terminal.app，iTerm2 备用；Linux 依次尝试 `x-terminal-emulator`、`gnome-terminal`、`kgx`、`konsole`、`xfce4-terminal`、`kitty`、`alacritty`、`wezterm`、`foot`、`terminator`、`xterm`、`urxvt`。全部不可用时返回手动命令，前端自动复制到剪贴板
-- 也可以直接手动运行：`node console/logtail.mjs --diag <diagnostics.log> --host <app.log>`；加 `--once` 只打印一次合并快照
+- 「在终端查看日志」与诊断弹窗的「终端查看」调用 `POST /api/debug/logs`（别名 `/api/debug/terminal`），与播放页右键「复制终端命令」共用 `shared/terminal-command.js`：写入同一份 `dataDir/files/logs/open-terminal-logs.ps1`（Windows）或 `open-terminal-logs.sh`（macOS / Linux）脚本，并生成同一条终端命令，在原生终端窗口中运行。脚本只跟踪插件 `diagnostics.log`，不清屏、不依赖 Node；终端内按 `Ctrl+C` 退出（不再合并宿主 `logs/app.log`）
+- 播放页右键「复制终端命令」会复制上述同一条运行命令，由用户自行粘贴到终端执行；控制台「终端查看」使用同一脚本与命令。脚本只增量追加插件诊断日志，不清屏，不依赖 Node，也不需要新增本机程序权限。
+- 终端启动：Windows 用 `cmd start` 拉起 PowerShell（Windows Terminal 为默认终端时直接进入 WT 标签页）；macOS 用 `osascript` 打开 Terminal.app，iTerm2 备用；Linux 依次尝试 `x-terminal-emulator`、`gnome-terminal`、`kgx`、`konsole`、`xfce4-terminal`、`kitty`、`alacritty`、`wezterm`、`foot`、`terminator`、`xterm`、`urxvt`。全部不可用时返回与右键菜单相同的命令，前端自动复制到剪贴板并提示
+- 找不到可用终端时返回的命令与右键菜单完全一致：Windows 为 `powershell.exe -NoLogo -NoExit -ExecutionPolicy Bypass -File "<脚本路径>"`，macOS / Linux 为 `sh '<脚本路径>'`；也可直接从右键菜单「复制终端命令」获取同一条命令手动运行
 
 ## 安全
 
 - 只监听 `127.0.0.1`，不对外网开放
+- 终端脚本路径按平台安全引用（Windows 命令行参数转义、Unix 单引号转义），路径含空格或引号也不会破坏命令结构
 - **没有鉴权**，本机任何程序都能访问
 - 持有明文凭据（存 `files/credentials.json`，旧版本在 `storage.json` 里的凭据首次使用时迁入；迁入后不再回读旧键，退出登录不会复活）。不用 `host.storage` 存凭据的原因：宿主只在首次访问时读入内存、之后每次写入整表回写文件，播放器内存里的旧表会在控制台登录后把凭据覆盖掉；`files` 每次操作都重读磁盘，两边写入互不覆盖。非凭据状态（设置覆盖值、缓存等）仍走 `storage.json`。
 - 用完可以关掉：控制台会随宿主退出
