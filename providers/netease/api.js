@@ -1437,37 +1437,196 @@ function decodeCommentCursor(cursor, offset) {
   return { pageNo: Math.floor(offsetOf(offset) / COMMENT_PAGE) + 1, serverCursor: raw };
 }
 
+// 宿主 v3.2.0 的 comments() 只传 id/sort/offset，不传 cursor；offset 是当前已加载的评论数。
+// 网易云 /api/v2/resource/comments 从第 2 页起必须带上一页返回的服务端 cursor：
+// 热门是 normalHot#N（服务端过滤后 N 会跳号），最新是上一页最后一条评论的毫秒时间戳。
+// 因此按“歌曲+排序”记住每个 offset 对应的服务端 cursor，offset 不连续时从第 1 页重放补齐。
+const COMMENT_CHAIN_LIMIT = 64;
+const COMMENT_REPLAY_LIMIT = 25;
+const commentChains = new Map();
+
+function commentChain(key) {
+  let chain = commentChains.get(key);
+  if (!chain) {
+    chain = { offsets: new Map(), total: 0, fromFirst: false };
+    commentChains.set(key, chain);
+    if (commentChains.size > COMMENT_CHAIN_LIMIT) {
+      const oldest = commentChains.keys().next().value;
+      if (oldest !== undefined) commentChains.delete(oldest);
+    }
+  }
+  return chain;
+}
+
+function resetCommentChain(key) {
+  const chain = commentChain(key);
+  chain.offsets.clear();
+  chain.total = 0;
+  chain.fromFirst = false;
+  commentChains.delete(key);
+  commentChains.set(key, chain);
+  return chain;
+}
+
+function cachedCommentEntry(chain, targetOffset) {
+  const exact = chain.offsets.get(targetOffset);
+  if (exact) return exact;
+  // 宿主按去重后的条数传 offset，可能略小于服务端累计条数（跨页/页内重复）。
+  // 取不小于 offset 的最近下一页 cursor；冷缓存显式 cursor 没从首页走过时不做此推断。
+  let nearest = null;
+  let hasEarlier = false;
+  for (const [offset, entry] of chain.offsets) {
+    if (offset < targetOffset) hasEarlier = true;
+    if (offset > targetOffset && (!nearest || offset < nearest.offset)) nearest = { offset, ...entry };
+  }
+  if (nearest && (hasEarlier || chain.fromFirst)) return nearest;
+  return null;
+}
+
+function staleCommentCursor(error) {
+  return Boolean(error) && error.code === "failed" &&
+    (Number(error.upstreamCode) === 400 || /（400）|参数错误/.test(String(error.message || "")));
+}
+
+function boolField(value) {
+  return value === true || value === 1 || value === "1" || value === "true";
+}
+
+function emptyCommentPage(total = 0) {
+  return { comments: [], total: Math.max(0, Number(total) || 0), more: false, cursor: "", sorts: ["hot", "new"] };
+}
+
+async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, offset, totalHint = 0 } = {}) {
+  const page = Math.max(1, Number(pageNo) || 1);
+  const cursorText = String(serverCursor || "");
+  // 第 2 页起服务端只认 cursor（缺了会返回 400 参数错误），没有 cursor 直接按失效处理。
+  if (page > 1 && !cursorText) {
+    return { result: emptyCommentPage(totalHint), nextServer: "", count: 0, total: Math.max(0, Number(totalHint) || 0), more: false };
+  }
+  const params = { threadId, pageNo: page, pageSize: COMMENT_PAGE, sortType, showInner: true };
+  if (page > 1) params.cursor = cursorText;
+  let j;
+  try {
+    j = await api("/api/v2/resource/comments", params);
+  } catch (e) {
+    // 页码/时间戳随评论增删会失效；宿主收到空页会正常结束“正在加载”，不会卡住。
+    if (page > 1 && staleCommentCursor(e)) {
+      return { result: emptyCommentPage(totalHint), nextServer: "", count: 0, total: Math.max(0, Number(totalHint) || 0), more: false };
+    }
+    throw e;
+  }
+  const data = j?.data || {};
+  const list = Array.isArray(data.comments) ? data.comments : [];
+  const total = Math.max(0, Number(data.totalCount) || Math.max(0, Number(totalHint) || 0));
+  const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
+  const hasMore = data.hasMore != null
+    ? boolField(data.hasMore)
+    : (total > 0 ? total > offsetOf(offset) + list.length : list.length >= COMMENT_PAGE);
+  const more = Boolean(hasMore) && list.length > 0 && Boolean(nextServer);
+  const comments = list.map(model.comment);
+  return {
+    result: {
+      comments,
+      total,
+      more,
+      cursor: more ? encodeCommentCursor(page + 1, nextServer) : "",
+      sorts: ["hot", "new"],
+    },
+    nextServer: more ? nextServer : "",
+    count: comments.length,
+    total,
+    more,
+  };
+}
+
+function rememberCommentPage(chain, offset, pageNo, response) {
+  if (response.total > 0 || response.count > 0) chain.total = response.total || chain.total;
+  if (response.more && response.nextServer) {
+    chain.offsets.set(offset + response.count, {
+      pageNo: Math.max(2, pageNo + 1),
+      cursor: response.nextServer,
+    });
+  }
+}
+
+async function replayCommentPage(threadId, sortType, key, targetOffset) {
+  const chain = commentChain(key);
+  let offset = 0;
+  let pageNo = 1;
+  let serverCursor = "";
+  let totalHint = chain.total || 0;
+  let response = null;
+  for (let step = 0; step < COMMENT_REPLAY_LIMIT; step++) {
+    response = await requestCommentPage(threadId, sortType, { pageNo, serverCursor, offset, totalHint });
+    if (response.count > 0) totalHint = response.total || totalHint;
+    chain.total = totalHint || chain.total;
+    rememberCommentPage(chain, offset, pageNo, response);
+    if (response.count === 0) return emptyCommentPage(chain.total);
+    const nextOffset = offset + response.count;
+    if (nextOffset === targetOffset) {
+      if (!response.more || !response.nextServer) return emptyCommentPage(chain.total);
+      const target = await requestCommentPage(threadId, sortType, {
+        pageNo: Math.max(2, pageNo + 1), serverCursor: response.nextServer, offset: nextOffset, totalHint,
+      });
+      rememberCommentPage(chain, nextOffset, Math.max(2, pageNo + 1), target);
+      return target.result;
+    }
+    if (nextOffset > targetOffset) {
+      // offset 落在上一页中间（宿主去重后数量变少），返回这一页让宿主按 id 去重。
+      return response.result;
+    }
+    if (!response.more || !response.nextServer) return emptyCommentPage(chain.total);
+    offset = nextOffset;
+    pageNo = Math.max(2, pageNo + 1);
+    serverCursor = response.nextServer;
+  }
+  return emptyCommentPage(chain.total);
+}
+
 /**
  * 评论统一走 /api/v2/resource/comments：
- * sortType 2=热门、3=最新。pageNo 用于热门/最新翻页，
- * 最新排序后续页再附带服务端 cursor；返回的下一页 cursor 编码为 "页码:服务端cursor"。
+ * sortType 2=热门、3=最新。pageNo 只区分首页/后续页，后续页必须带上一页返回的服务端 cursor；
+ * 宿主实际只传 offset，这里用链式缓存（或从首页重放）拿到对应 cursor。
+ * 返回的下一页 cursor 仍编码为 "页码:服务端cursor"，兼容传入 cursor 的宿主/调用方。
  */
 async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "" } = {}) {
   const normalized = sort === "new" ? "new" : "hot";
   const sortType = normalized === "new" ? 3 : 2;
-  const { pageNo, serverCursor } = decodeCommentCursor(cursor, offset);
-  const params = { threadId, pageNo, pageSize: COMMENT_PAGE, sortType, showInner: true };
-  if (sortType === 3 && pageNo > 1 && serverCursor) params.cursor = serverCursor;
-  const j = await api("/api/v2/resource/comments", params);
-  const data = j?.data || {};
-  const list = Array.isArray(data.comments) ? data.comments : [];
-  const total = Math.max(0, Number(data.totalCount) || 0);
-  const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
-  const hasMore = data.hasMore != null
-    ? Boolean(data.hasMore)
-    : (total > 0 ? total > pageNo * COMMENT_PAGE : list.length >= COMMENT_PAGE);
-  const more = Boolean(hasMore) && list.length > 0;
-  return {
-    comments: list.map(model.comment),
-    total,
-    more,
-    cursor: more ? encodeCommentCursor(pageNo + 1, nextServer) : "",
-    sorts: ["hot", "new"],
-  };
+  const targetOffset = offsetOf(offset);
+  const key = `${threadId}|${sortType}`;
+  const rawCursor = String(cursor || "").trim();
+  if (rawCursor) {
+    const decoded = decodeCommentCursor(rawCursor, targetOffset);
+    const pageNo = targetOffset > 0 && decoded.pageNo === 1
+      ? Math.floor(targetOffset / COMMENT_PAGE) + 1
+      : decoded.pageNo;
+    const chain = commentChain(key);
+    const response = await requestCommentPage(threadId, sortType, {
+      pageNo, serverCursor: decoded.serverCursor, offset: targetOffset, totalHint: chain.total,
+    });
+    const pageOffset = targetOffset > 0 ? targetOffset : (pageNo > 1 ? (pageNo - 1) * COMMENT_PAGE : 0);
+    rememberCommentPage(chain, pageOffset, pageNo, response);
+    return response.result;
+  }
+  if (targetOffset === 0) {
+    const chain = resetCommentChain(key);
+    const response = await requestCommentPage(threadId, sortType, { pageNo: 1, serverCursor: "", offset: 0 });
+    chain.fromFirst = true;
+    rememberCommentPage(chain, 0, 1, response);
+    return response.result;
+  }
+  const chain = commentChain(key);
+  const entry = cachedCommentEntry(chain, targetOffset);
+  if (!entry) return replayCommentPage(threadId, sortType, key, targetOffset);
+  const response = await requestCommentPage(threadId, sortType, {
+    pageNo: entry.pageNo, serverCursor: entry.cursor, offset: targetOffset, totalHint: chain.total,
+  });
+  rememberCommentPage(chain, targetOffset, entry.pageNo, response);
+  return response.result;
 }
 
 /**
- * 歌曲评论。宿主评论页默认「热门」，热门/最新都可通过 cursor（或 offset）翻页。
+ * 歌曲评论。宿主评论页默认「热门」，热门/最新都可通过 offset 或 cursor 翻页。
  * 支持发布、回复与点赞。
  */
 export async function comments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
