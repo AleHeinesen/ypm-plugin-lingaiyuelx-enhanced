@@ -320,7 +320,9 @@ export function matchesAudioHeader(bytes, ext) {
   if (!bytes || bytes.length < 4) return false;
   const tag = id3Info(bytes);
   const offset = tag?.end || 0;
-  if (tag && offset + 4 > bytes.length) return bytes[3] >= 2 && bytes[3] <= 4;
+  if (tag && offset + 4 > bytes.length) {
+    return ext === '.mp3' && bytes[3] >= 2 && bytes[3] <= 4;
+  }
   if (ext === '.flac') {
     return asciiAt(bytes, offset, 4) === 'fLaC' && Boolean(parseFlacStreamInfo(bytes, offset)?.sampleRate > 0);
   }

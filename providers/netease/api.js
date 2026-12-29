@@ -1436,7 +1436,7 @@ export async function stream({ id: value, quality, deadline, credential, require
     }
   }
   if (firstError) throw firstError;
-  fail("unavailable", loggedIn ? "此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲" : "此歌曲需要登录或相应会员权限，请先扫码登录网易云音乐");
+  fail("unavailable", loggedIn ? "此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲" : "此歌曲需要登录或相应会员权限，请先扫码登录网易云音乐", true);
 }
 
 const lyricText = (value) => typeof value === "string" ? value : value?.lyric || "";

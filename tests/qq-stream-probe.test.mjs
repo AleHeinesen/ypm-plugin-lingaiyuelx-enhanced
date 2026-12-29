@@ -513,3 +513,197 @@ test('9 份 locale 均包含超时/格式/不支持地址文案且 key 集合一
     }
   }
 });
+
+function probeFixture({
+  status = 200,
+  contentType = 'audio/mpeg',
+  contentLength = '',
+  url = '',
+  bytes = MP3_BYTES,
+  chunks = null,
+  body = undefined,
+  state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 },
+} = {}) {
+  const response = {
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    headers: {
+      get: (name) => {
+        const key = String(name || '').toLowerCase();
+        if (key === 'content-type') return contentType;
+        if (key === 'content-length') return contentLength;
+        return '';
+      },
+    },
+    body,
+    async arrayBuffer() {
+      state.arrayBuffer += 1;
+      return bytes;
+    },
+  };
+  if (chunks) {
+    response.body = {
+      getReader() {
+        let at = 0;
+        return {
+          async read() {
+            state.reads += 1;
+            if (at >= chunks.length) return { done: true, value: undefined };
+            return { done: false, value: chunks[at++] };
+          },
+          async cancel() { state.readerCancel += 1; },
+        };
+      },
+      async cancel() { state.bodyCancel += 1; },
+    };
+  }
+  return { response, state };
+}
+
+const probeFormat = { ext: '.mp3', level: 'high', quality: 'high' };
+const probeData = { sip: ['https://isure.stream.qqmusic.qq.com/'] };
+const probeFile = 'M800' + SONG_MID + SONG_MID + '.mp3';
+const probePath = '/' + probeFile;
+
+async function runProbe(response) {
+  const origFetch = globalThis.fetch;
+  const failures = new Map();
+  globalThis.fetch = async () => response;
+  try {
+    const url = await probeQQAudio(probeData, probePath, probeFile, probeFormat, Date.now() + 2000, failures, {});
+    return { url, failures };
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+}
+
+test('P2-1 大 ID3 只放行 MP3；FLAC 必须真实 fLaC/STREAMINFO 且时长有效', async () => {
+  const bigId3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f]);
+  assert.equal(matchesAudioHeader(bigId3, '.mp3'), true);
+  assert.equal(matchesAudioHeader(bigId3, '.flac'), false);
+  const flac = makeFlacBytes(44100, 16, 200);
+  assert.equal(matchesAudioHeader(flac, '.flac'), true);
+  const flacNoDuration = makeFlacBytes(44100, 16, 0);
+  assert.equal(matchesAudioHeader(flacNoDuration, '.flac'), true);
+
+  // mappedPath master 收到大 ID3 字节：不能当 FLAC 放行
+  reset();
+  song.interval = 200;
+  vkeyHandler = (param, filename) => ({
+    sip: ['https://aqqmusic.tc.qq.com/'],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
+  });
+  cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: bigId3 });
+  await assert.rejects(qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 }), (err) => {
+    assert.equal(err.code, 'failed');
+    assert.equal(err.retryable, false);
+    assert.match(err.message, /音频格式异常/);
+    return true;
+  });
+
+  // 短曲（expected <= 10s）且缺少时长字段：不能绕过
+  reset();
+  song.interval = 5;
+  vkeyHandler = (param, filename) => ({
+    sip: ['https://aqqmusic.tc.qq.com/'],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
+  });
+  cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: flacNoDuration });
+  await assert.rejects(qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 }), (err) => {
+    assert.equal(err.code, 'failed');
+    assert.equal(err.retryable, false);
+    assert.match(err.message, /音频格式异常/);
+    return true;
+  });
+
+  // 非 mappedPath 的 .flac 同样拒绝大 ID3
+  reset();
+  song.interval = 200;
+  vkeyHandler = (param, filename) => ({
+    sip: ['https://isure.stream.qqmusic.qq.com/'],
+    midurlinfo: [{ filename, purl: '/' + filename, result: 0 }],
+  });
+  cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: bigId3 });
+  await assert.rejects(qq.stream({ id: SONG_MID, quality: 'lossless', deadline: Date.now() + 2000 }), (err) => {
+    assert.equal(err.code, 'failed');
+    assert.equal(err.retryable, false);
+    assert.match(err.message, /音频格式异常/);
+    return true;
+  });
+});
+
+test('P2-2 200 忽略 Range 只读前 2048 字节并 cancel；无流大响应拒绝', async () => {
+  const big = new Uint8Array(4096);
+  big.set([0x49, 0x44, 0x33, 0x03, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f], 0);
+  for (const status of [200, 206]) {
+    const state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const { response } = probeFixture({ status, contentLength: String(50 * 1024 * 1024), chunks: [big], state });
+    const { url } = await runProbe(response);
+    assert.equal(url, 'https://isure.stream.qqmusic.qq.com/' + probeFile);
+    assert.equal(state.reads, 1, '读取首个块到 2048 字节后应停止，不再 read');
+    assert.ok(state.readerCancel >= 1, '应 cancel reader');
+    assert.ok(state.bodyCancel >= 1, '应 cancel body');
+    assert.equal(state.arrayBuffer, 0, '不应调用 arrayBuffer 读整首');
+  }
+
+  const state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+  const { response } = probeFixture({ status: 200, contentLength: String(50 * 1024 * 1024), bytes: MP3_BYTES, state });
+  const { url, failures } = await runProbe(response);
+  assert.equal(url, null);
+  assert.ok(failures.has('content'));
+  assert.equal(state.arrayBuffer, 0, '无流 200 大响应不得退化为无上限 arrayBuffer');
+});
+
+test('P2-5 提前返回取消响应体；重定向后复验最终地址并返回最终 URL', async () => {
+  for (const scenario of [
+    { status: 503, contentType: 'text/html', expected: 'http' },
+    { status: 200, contentType: 'text/html', expected: 'content' },
+    { status: 200, contentType: 'audio/mpeg', bytes: new Uint8Array([0x3c, 0x68, 0x74, 0x6d, 0x6c]), expected: 'content' },
+  ]) {
+    const state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const { response } = probeFixture({
+      ...scenario,
+      state,
+      body: { async cancel() { state.bodyCancel += 1; } },
+    });
+    const { url, failures } = await runProbe(response);
+    assert.equal(url, null);
+    assert.ok(failures.has(scenario.expected));
+    assert.ok(state.bodyCancel >= 1, '提前返回应 cancel 响应体');
+  }
+
+  // 重定向到非白名单域名 -> address，并取消 body
+  {
+    const state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const { response } = probeFixture({
+      status: 206, url: 'https://evil.example/' + probeFile, state,
+      body: { async cancel() { state.bodyCancel += 1; } },
+    });
+    const { url, failures } = await runProbe(response);
+    assert.equal(url, null);
+    assert.ok(failures.has('address'));
+    assert.ok(state.bodyCancel >= 1);
+  }
+
+  // 重定向到官方试听 URL -> content，并取消 body
+  {
+    const state = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const { response } = probeFixture({
+      status: 206, url: 'https://isure.stream.qqmusic.qq.com/' + probeFile + '?fromtag=preview', state,
+      body: { async cancel() { state.bodyCancel += 1; } },
+    });
+    const { url, failures } = await runProbe(response);
+    assert.equal(url, null);
+    assert.ok(failures.has('content'));
+    assert.ok(state.bodyCancel >= 1);
+  }
+
+  // 合法官方重定向：返回复验后的最终 URL
+  {
+    const finalUrl = 'https://aqqmusic.tc.qq.com/redirected/' + probeFile;
+    const { response } = probeFixture({ status: 206, url: finalUrl, bytes: MP3_BYTES });
+    const { url } = await runProbe(response);
+    assert.equal(url, finalUrl);
+  }
+});

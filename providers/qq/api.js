@@ -1058,19 +1058,34 @@ export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
   return manipulatePlaylistTracks('DelSonglist', value, trackIds);
 }
 
+function playlistDirId(item) {
+  for (const raw of [item?.dirid, item?.dirId]) {
+    if (raw == null) continue;
+    const text = String(raw).trim();
+    if (!text) continue;
+    const value = Number(text);
+    if (Number.isFinite(value)) return value;
+  }
+  return NaN;
+}
+
 function sortCreatedPlaylists(rows) {
   if (!Array.isArray(rows) || rows.length <= 1) return rows;
   const liked = [];
   const rest = [];
   for (const item of rows) {
-    if (Number(item?.dirid ?? item?.dirId ?? 0) === 201) liked.push(item);
+    if (playlistDirId(item) === 201) liked.push(item);
     else rest.push(item);
   }
   const weighted = [];
   const unweighted = [];
   rest.forEach((item, index) => {
     const raw = item?.sortWeight;
-    const value = raw == null || raw === '' || typeof raw === 'boolean' ? NaN : Number(raw);
+    let value = NaN;
+    if (raw != null && typeof raw !== 'boolean') {
+      const text = String(raw).trim();
+      if (text) value = Number(text);
+    }
     if (Number.isFinite(value)) weighted.push({ item, value, index });
     else unweighted.push(item);
   });
@@ -2065,7 +2080,7 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
     }
     const expected = Number(song.interval) || 0;
     const validate = mappedPath ? ({ info }) => {
-      if (!info) return '无法识别的音频';
+      if (!info || !(info.sampleRate > 0) || !(info.duration > 0)) return '无法识别的音频';
       if (expected > 10 && Math.abs(info.duration - expected) > Math.max(3, expected * 0.03)) {
         console.warn('[qq] 跳过时长不符的 ' + format.level + ' 音频：' + Number(info.duration || 0).toFixed(1) + 's / 期望 ' + expected + 's');
         return 'duration';

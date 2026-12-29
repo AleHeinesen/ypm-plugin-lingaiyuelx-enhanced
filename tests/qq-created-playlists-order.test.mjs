@@ -56,7 +56,7 @@ const reset = (userId = '100') => {
   calls.length = 0;
   rowsByUin.clear();
   accounts.clear('qq');
-  credSet('p:qq:sessionEpoch', ++epochSeq);
+  credSet('p:qq:sessionEpoch', epochSeq += 100);
   seedAccount('100');
   seedAccount('200');
   switchAccount(userId);
@@ -142,4 +142,23 @@ test('dirId 驼峰也能识别 201；无 sortWeight 时保持原顺序不变', a
   handler = async (call) => (call.method === 'GetPlaylistByUin' ? { v_playlist: rowsByUin.get(String(call.param.uin)) } : {});
   const rows = await fetchCreatedPlaylists();
   assert.deepEqual(rows.map((x) => x.title), ['Liked', 'C', 'A', 'B']);
+});
+
+test('边界：空白 dirid 回退 dirId=201；空白 sortWeight 按缺失处理并排在有效权重之后', async () => {
+  reset('100');
+  rowsByUin.set('100', [
+    { tid: 41, dirid: '', dirId: 201, title: 'LikedBlankDirid', sortWeight: ' ' },
+    { tid: 42, dirid: 1, title: 'SpaceWeight', sortWeight: ' ' },
+    { tid: 43, dirid: 2, title: 'Heavy', sortWeight: 20 },
+    { tid: 44, dirid: 3, title: 'EmptyWeight', sortWeight: '' },
+    { tid: 45, dirid: 4, title: 'Light', sortWeight: ' 10 ' },
+    { tid: 46, dirid: 5, title: 'Zero', sortWeight: 0 },
+  ]);
+  handler = async (call) => (call.method === 'GetPlaylistByUin' ? { v_playlist: rowsByUin.get(String(call.param.uin)) } : {});
+  const rows = await fetchCreatedPlaylists();
+  assert.deepEqual(rows.map((x) => x.title), [
+    'LikedBlankDirid', 'Zero', 'Light', 'Heavy', 'SpaceWeight', 'EmptyWeight',
+  ]);
+  assert.equal(rows[0].dirid, '');
+  assert.equal(rows[0].dirId, 201);
 });

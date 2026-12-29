@@ -345,13 +345,23 @@ function scheduleProviderPoll() {
 }
 scheduleProviderPoll();
 
+/** 根据 decode 结果推断音源：显式 provider 优先，裸 QQ MID 推断为 qq，其余返回空串。 */
+function inferProvider(providerOrParsed, maybeId) {
+  const parsed = providerOrParsed && typeof providerOrParsed === 'object'
+    ? providerOrParsed
+    : { provider: providerOrParsed, id: maybeId };
+  const provider = String(parsed.provider || '');
+  if (provider) return provider;
+  const id = String(parsed.id ?? '');
+  // 裸 QQ MID 是 14 位字母数字且至少含一个字母；纯数字是网易云 id，不能误判。
+  return /^[0-9A-Za-z]{14}$/.test(id) && /[A-Za-z]/.test(id) ? 'qq' : '';
+}
+
 function target(value) {
   const { provider, id } = decode(value);
-  // 裸 QQ MID 是 14 位字母数字且至少含一个字母；纯数字是网易云 id，不能误判。
-  const inferred = !provider && /^[0-9A-Za-z]{14}$/.test(id) && /[A-Za-z]/.test(id) ? 'qq' : '';
   // 裸 id 优先归当前账号所属音源，而不是写死网易云：
   // 宿主的页面缓存里可能存着切换前的 id，跟着账号走才不会张冠李戴。
-  const name = provider || inferred || activeAccountProvider() || PRIMARY;
+  const name = inferProvider(provider, id) || activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api) throw Object.assign(new Error(t('未知音源')), { code: 'unsupported' });
   return { provider: name, api, id };
@@ -390,7 +400,7 @@ const tagPlaylist = (provider, playlist) => playlist && {
   tracks: Array.isArray(playlist.tracks) ? playlist.tracks.map((x) => tagTrack(provider, x)) : playlist.tracks,
 };
 // 导出给回归测试直接校验命名空间与路由；宿主侧仍通过上面的公开入口使用。
-export { target, tagTrack, tagAlbum, tagArtist };
+export { target, tagTrack, tagAlbum, tagArtist, inferProvider };
 
 function withSearchPlatform(provider, entity) {
   if (!entity || typeof entity !== 'object') return entity;
@@ -833,7 +843,8 @@ export async function deletePlaylist({ id: value } = {}) {
 function rawPlaylistTrackIds(provider, trackIds) {
   return (Array.isArray(trackIds) ? trackIds : []).map((value) => {
     const parsed = decode(value);
-    if (parsed.provider && parsed.provider !== provider) throw unsupportedOperation();
+    const parsedProvider = inferProvider(parsed.provider, parsed.id);
+    if (parsedProvider && parsedProvider !== provider) throw unsupportedOperation();
     return parsed.id;
   });
 }
@@ -907,7 +918,7 @@ export async function isLiked({ ids = [] }) {
   const groups = new Map();
   for (const value of ids) {
     const { provider, id } = decode(value);
-    const name = provider || activeAccountProvider() || PRIMARY;
+    const name = inferProvider(provider, id) || activeAccountProvider() || PRIMARY;
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(id);
   }
@@ -1415,8 +1426,9 @@ const recentStreamResults = new Map();
 const RECENT_STREAM_TTL_MS = 5 * 60 * 1000;
 const RECENT_STREAM_LIMIT = 32;
 
-function streamCacheKey(value, quality) {
-  const providerHint = decode(value).provider;
+export function streamCacheKey(value, quality) {
+  const parsed = decode(value);
+  const providerHint = inferProvider(parsed.provider, parsed.id);
   const qualityKey = readQuality(providerHint, quality) || normalizeQualityMode(quality) ||
     normalizeCoreQuality(quality) || String(quality ?? '');
   return String(value ?? '') + '|' + qualityKey;
@@ -1522,8 +1534,9 @@ export function shouldFallbackToLuoxue(err, options = {}) {
   return false;
 }
 
-function streamRetryableError(err, id) {
+export function streamRetryableError(err, id) {
   if (String(id || '').startsWith('podcast-program:')) return false;
+  if (err && err.retryable === false) return false;
   const code = String((err && err.code) || '');
   if (code === 'signIn' || code === 'unsupported') return false;
   if (code === 'unavailable' || code === 'failed' || code === 'timeout' || code === 'network') return true;
@@ -1730,9 +1743,10 @@ export function playback({ track, playing, position } = {}) {
   handleTrackStart(track.id);
 }
 
-function eventTarget(track) {
+export function eventTarget(track) {
   if (!track || track.id == null) return null;
-  const { provider, id } = decode(track.id);
+  const { provider: decodedProvider, id } = decode(track.id);
+  const provider = inferProvider(decodedProvider, id);
   if (!provider) return null;
   const api = registry[provider];
   return api ? { provider, api, id } : null;
@@ -1839,9 +1853,9 @@ export function removeAccount({ provider, id }) {
   return api.removeAccount(id);
 }
 
-function downloadRequestTarget(value) {
+export function downloadRequestTarget(value) {
   const { provider: decodedProvider, id } = decode(value);
-  const provider = decodedProvider || PRIMARY;
+  const provider = inferProvider(decodedProvider, id) || PRIMARY;
   if (!PROVIDERS.includes(provider)) return null;
   if (provider === 'netease' ? !/^\d{1,32}$/.test(id) : !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
   return { provider, id };
@@ -1855,7 +1869,8 @@ function rawPlaylistRef(playlist) {
 }
 
 export function trackMenu({ track, playlist } = {}) {
-  const { provider, id } = decode(track?.id);
+  const { provider: decodedProvider, id } = decode(track?.id);
+  const provider = inferProvider(decodedProvider, id);
   const api = registry[provider || PRIMARY];
   const rawTrack = track ? { ...track, id, ...(provider ? { source: provider } : {}) } : track;
   const result = api?.trackMenu ? api.trackMenu({ track: rawTrack, playlist: rawPlaylistRef(playlist) }) : [];
@@ -1991,9 +2006,10 @@ export async function menuAction(args) {
     }
   }
   const parsed = decode(args?.track?.id);
+  const providerHint = inferProvider(parsed.provider, parsed.id);
   const { provider, api, id } = target(args?.track?.id);
   if (typeof api.menuAction !== "function") return {};
-  const track = args?.track ? { ...args.track, id, ...(parsed.provider ? { source: provider } : {}) } : args?.track;
+  const track = args?.track ? { ...args.track, id, ...(providerHint ? { source: provider } : {}) } : args?.track;
   const result = await api.menuAction({ ...args, track, playlist: rawPlaylistRef(args?.playlist) });
   if (result?.open?.id && provider && !String(result.open.id).startsWith(provider + ":")) {
     return { ...result, open: { ...result.open, id: encode(provider, result.open.id) } };

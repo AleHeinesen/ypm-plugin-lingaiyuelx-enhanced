@@ -4,6 +4,8 @@ import { remainingMs } from '../../shared/deadline.js';
 const CDN_TIMEOUT_MS = 4500;
 const STAGGER_MS = 350;
 const PROBE_BUDGET_MS = 6000;
+const PROBE_PREFIX_BYTES = 2048;
+const MAX_UNSTREAMED_BYTES = 1024 * 1024;
 
 function isOfficialCdn(hostname) {
   return hostname === 'aqqmusic.tc.qq.com'
@@ -37,6 +39,73 @@ export function audioUrls(data, path, filename, options = {}) {
   return [...urls.values()];
 }
 
+function cancelResponseBody(response) {
+  const body = response?.body;
+  if (!body || typeof body.cancel !== 'function') return Promise.resolve();
+  try {
+    return Promise.resolve(body.cancel()).catch(() => {});
+  } catch (_) {
+    return Promise.resolve();
+  }
+}
+
+function probeContentLength(response) {
+  try {
+    const raw = response?.headers?.get?.('content-length');
+    if (raw == null || String(raw).trim() === '') return NaN;
+    return Number(raw);
+  } catch (_) {
+    return NaN;
+  }
+}
+
+// 探测只需要文件头：优先流式读前 2048 字节并及时 cancel，避免 200 忽略 Range 时读入整首。
+async function readProbeBytes(response, status) {
+  const body = response?.body;
+  const reader = body && typeof body.getReader === 'function' ? body.getReader() : null;
+  if (reader) {
+    const chunks = [];
+    let total = 0;
+    try {
+      while (total < PROBE_PREFIX_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || !value.length) continue;
+        const view = value instanceof Uint8Array ? value : new Uint8Array(value);
+        const take = Math.min(view.length, PROBE_PREFIX_BYTES - total);
+        chunks.push(view.subarray(0, take));
+        total += take;
+        if (take < view.length) break;
+      }
+    } finally {
+      try { await reader.cancel?.(); } catch (_) { /* 已关闭 */ }
+      await cancelResponseBody(response);
+    }
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, at);
+      at += chunk.length;
+    }
+    return out;
+  }
+  const length = probeContentLength(response);
+  if (status !== 206 && Number.isFinite(length) && length > MAX_UNSTREAMED_BYTES) {
+    await cancelResponseBody(response);
+    return null;
+  }
+  let all = null;
+  if (typeof response?.arrayBuffer === 'function') all = new Uint8Array(await response.arrayBuffer());
+  else if (typeof response?.bytes === 'function') all = new Uint8Array(await response.bytes());
+  else {
+    await cancelResponseBody(response);
+    return new Uint8Array(0);
+  }
+  const out = all.length > PROBE_PREFIX_BYTES ? all.slice(0, PROBE_PREFIX_BYTES) : all;
+  await cancelResponseBody(response);
+  return out;
+}
+
 async function verifyQQAudio(url, format, controller, deadline, options = {}) {
   const started = Date.now();
   const remaining = remainingMs(deadline);
@@ -56,17 +125,44 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
     });
     const status = response.status;
     if (status !== 200 && status !== 206) {
+      await cancelResponseBody(response);
       return { kind: status === 408 || status === 504 ? 'timeout' : 'http', status };
     }
+    let finalUrl = url.href;
+    if (response.url) {
+      let parsedFinal = null;
+      try { parsedFinal = new URL(String(response.url)); } catch (_) { parsedFinal = null; }
+      const allowed = parsedFinal
+        && parsedFinal.protocol === 'https:'
+        && !parsedFinal.username && !parsedFinal.password
+        && (!parsedFinal.port || parsedFinal.port === '443')
+        && isOfficialCdn(parsedFinal.hostname);
+      if (!allowed) {
+        await cancelResponseBody(response);
+        return { kind: 'address', status };
+      }
+      if (detectTrialUrl(parsedFinal.href)) {
+        await cancelResponseBody(response);
+        return { kind: 'content', status };
+      }
+      finalUrl = parsedFinal.href;
+    }
     const type = String(response.headers?.get?.('content-type') || '').toLowerCase();
-    if (/json|html|xml|text\/plain/i.test(type)) return { kind: 'content', status };
-    if (response.url && detectTrialUrl(response.url)) return { kind: 'content', status };
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (/json|html|xml|text\/plain/i.test(type)) {
+      await cancelResponseBody(response);
+      return { kind: 'content', status };
+    }
+    const bytes = await readProbeBytes(response, status);
+    if (!bytes) return { kind: 'content', status, reason: 'too-large' };
     if (!bytes.length || !matchesAudioHeader(bytes, format.ext)) return { kind: 'content', status };
     let info = null;
     if (format.ext === '.flac') {
       const audio = inspectAudio(bytes);
+      if (audio.container !== 'flac' || !(audio.sampleRate > 0) || !(audio.audioSeconds > 0)) {
+        return { kind: 'content', status, reason: 'flac' };
+      }
       info = {
+        container: audio.container,
         sampleRate: audio.sampleRate,
         channels: audio.channels,
         bitsPerSample: audio.bitsPerSample,
@@ -77,7 +173,7 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
       const reason = options.validate({ bytes, info, format });
       if (reason) return { kind: 'content', status, reason };
     }
-    return { kind: 'ok', url: url.href, info, status };
+    return { kind: 'ok', url: finalUrl, info, status };
   })().catch((e) => {
     // Go fetch bridge 会把传输错误报成 TypeError。
     const aborted = controller.signal.aborted

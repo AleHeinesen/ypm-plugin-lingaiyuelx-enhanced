@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 
 const storage = new Map();
 const files = new Map();
+const settings = {};
 let activeProvider = 'netease';
 
 globalThis.host = {
@@ -12,7 +13,7 @@ globalThis.host = {
   dir: '/tmp/fake-plugin',
   platform: process.platform,
   t: (message) => String(message),
-  setting: (key) => (key === 'activeProvider' ? activeProvider : ''),
+  setting: (key) => (key === 'activeProvider' ? activeProvider : (settings[key] ?? '')),
   storage: {
     get: (key) => storage.get(key),
     set: (key, value) => storage.set(key, value),
@@ -33,7 +34,10 @@ globalThis.fetch = async (url) => {
   throw new Error('本测试不应触发网络请求：' + String(url));
 };
 
-const { target, tagTrack, tagAlbum, tagArtist } = await import('../index.js');
+const {
+  target, tagTrack, tagAlbum, tagArtist, inferProvider, streamRetryableError,
+  eventTarget, downloadRequestTarget, trackMenu, streamCacheKey,
+} = await import('../index.js');
 
 test('嵌套 ID：QQ track/album/artist 在活跃账号为 netease 时仍路由到 QQ', () => {
   activeProvider = 'netease';
@@ -152,4 +156,56 @@ test('target：14 位含字母裸 QQ MID 推断为 qq，纯数字网易云 ID �
   activeProvider = 'qq';
   assert.equal(target('12345678901234').provider, 'qq');
   assert.equal(target('netease:186001').provider, 'netease');
+});
+
+test('统一推断：inferProvider 与 target/eventTarget/downloadRequestTarget/trackMenu/streamCacheKey 行为一致', () => {
+  activeProvider = 'netease';
+  const mid = '0039MnYb0qxYhV';
+  const numeric = '12345678901234';
+  assert.equal(inferProvider('', mid), 'qq');
+  assert.equal(inferProvider({ provider: '', id: mid }), 'qq');
+  assert.equal(inferProvider('', numeric), '');
+  assert.equal(inferProvider('netease', mid), 'netease');
+
+  assert.equal(target(mid).provider, 'qq');
+  assert.equal(target(numeric).provider, 'netease');
+
+  assert.deepEqual({ provider: eventTarget({ id: mid }).provider, id: eventTarget({ id: mid }).id }, { provider: 'qq', id: mid });
+  assert.equal(eventTarget({ id: numeric }), null, '无前缀的纯数字网易云 ID 在 eventTarget 仍无法识别');
+  assert.equal(eventTarget({ id: 'netease:186001' }).provider, 'netease');
+
+  assert.deepEqual(downloadRequestTarget(mid), { provider: 'qq', id: mid });
+  assert.deepEqual(downloadRequestTarget(numeric), { provider: 'netease', id: numeric });
+
+  const qqMenu = trackMenu({ track: { id: mid, name: 'Song' } });
+  assert.ok(qqMenu.some((item) => item.id === 'open-qqmusic'), '裸 QQ MID 应走 QQ 菜单');
+  assert.ok(qqMenu.some((item) => item.id === 'download-song'));
+  assert.ok(!qqMenu.some((item) => item.id === 'open-netease'));
+  const neMenu = trackMenu({ track: { id: numeric, name: 'Song' } });
+  assert.ok(neMenu.some((item) => item.id === 'open-netease'), '纯数字裸 ID 仍按活跃账号走网易云菜单');
+  assert.ok(!neMenu.some((item) => item.id === 'open-qqmusic'));
+
+  settings['qq:quality'] = 'master';
+  settings['netease:quality'] = 'standard';
+  try {
+    assert.equal(streamCacheKey(mid, ''), mid + '|master', '裸 QQ MID 应使用 qq 音质设置');
+    assert.equal(streamCacheKey('qq:' + mid, ''), 'qq:' + mid + '|master');
+    assert.equal(streamCacheKey('netease:' + mid, ''), 'netease:' + mid + '|standard');
+    assert.equal(streamCacheKey(numeric, ''), numeric + '|auto_best', '纯数字裸 ID 不应被推断为 qq');
+  } finally {
+    delete settings['qq:quality'];
+    delete settings['netease:quality'];
+  }
+});
+
+test('streamRetryableError：retryable:false 不重试，其余保持现有 code 语义', () => {
+  assert.equal(streamRetryableError({ code: 'failed', retryable: false, qqProbeFailure: true }, 'qq:mid'), false);
+  assert.equal(streamRetryableError({ code: 'failed', retryable: false, status: 404 }, 'qq:mid'), false);
+  assert.equal(streamRetryableError({ code: 'timeout', retryable: true }, 'qq:mid'), true);
+  assert.equal(streamRetryableError({ code: 'network', retryable: true }, 'qq:mid'), true);
+  assert.equal(streamRetryableError({ code: 'failed', retryable: true, status: 503 }, 'qq:mid'), true);
+  assert.equal(streamRetryableError({ code: 'failed' }, 'qq:mid'), true);
+  assert.equal(streamRetryableError({ code: 'unavailable', retryable: false }, 'qq:mid'), false);
+  assert.equal(streamRetryableError({ code: 'unsupported' }, 'qq:mid'), false);
+  assert.equal(streamRetryableError({ code: 'failed' }, 'podcast-program:1'), false);
 });
