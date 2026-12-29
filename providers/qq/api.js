@@ -2322,7 +2322,10 @@ export async function detail(value, options = {}) {
   try {
     const song = await songDetail(value, options);
     const names = model.list(song.singer).map((x) => x.name).filter(Boolean);
+    const row = model.track(song);
     return {
+      album: row.album, artists: row.artists, trackNo: row.trackNo, disc: row.disc,
+      aliases: row.aliases, isrc: row.isrc, durationMs: row.duration,
       title: model.clean(song.name || song.title),
       artist: names.join(' / '),
       duration: Math.round((song.interval || 0)),

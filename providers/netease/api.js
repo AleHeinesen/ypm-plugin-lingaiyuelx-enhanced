@@ -2019,7 +2019,10 @@ export async function detail(value, options = {}) {
     const j = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: remainingMs(options?.deadline) });
     const song = j.songs?.[0];
     if (!song) return null;
+    const row = model.track(song);
     return {
+      album: row.album, artists: row.artists, trackNo: row.trackNo, disc: row.disc,
+      aliases: row.aliases, isrc: row.isrc, durationMs: row.duration,
       title: song.name || "",
       artist: (song.ar || []).map((x) => x.name).filter(Boolean).join(" / "),
       duration: Math.round((song.dt || 0) / 1000),

@@ -241,14 +241,33 @@ export function scoreOfficialCandidate(detail, track) {
   return score;
 }
 
+// Older hosts may consider same-title pressings interchangeable. Keep
+// only candidates with a compatible year and a single destination album.
+function consistentEditions(detail, tracks, ranked) {
+  const year = row => Number(row?.year) || Number(String(row?.album?.released || '').slice(0, 4));
+  const from = year(detail);
+  const byId = new Map(tracks.map(row => [String(row?.id), row]));
+  const codes = ranked.filter(row => row.path === 'isrc');
+  if (codes.length) return codes;
+  const albums = new Set();
+  const eligible = ranked.filter(row => {
+    const track = byId.get(String(row.id));
+    if (!track || (from && year(track) && Math.abs(from - year(track)) > 1)) return false;
+    if (track.album?.id) albums.add(String(track.album.id));
+    return true;
+  });
+  return albums.size > 1 ? [] : eligible;
+}
+
 export function rankOfficialCandidates(detail, tracks, limit = 3) {
   if (typeof globalThis.host?.matchTracks === 'function') {
     const target = {
-      name: detail.title, album: detail.album, duration: Math.round(Number(detail.duration || 0) * 1000),
+      name: detail.title, album: detail.album, duration: detail.durationMs || Math.round(Number(detail.duration || 0) * 1000),
       artists: detail.artists || String(detail.artist || '').split(/\s+[\/&]\s+|[、,，]/).filter(Boolean),
-      isrc: detail.isrc, trackNo: detail.trackNo, disc: detail.disc,
+      isrc: detail.isrc, trackNo: detail.trackNo, disc: detail.disc, year: detail.year, aliases: detail.aliases,
     };
-    return globalThis.host.matchTracks(target, tracks).filter(row => row.confident)
+    const ranked = globalThis.host.matchTracks(target, tracks).filter(row => row.confident);
+    return consistentEditions(detail, tracks, ranked)
       .slice(0, Math.max(1, Number(limit) || 3)).map(({ id, score }) => ({ id, score }));
   }
   const ranked = [];
@@ -263,5 +282,51 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
     ranked.push({ id, score, index });
   });
   ranked.sort((a, b) => (b.score - a.score) || (a.index - b.index));
-  return ranked.slice(0, max).map(({ id, score }) => ({ id, score }));
+  return consistentEditions(detail, tracks || [], ranked).slice(0, max).map(({ id, score }) => ({ id, score }));
+}
+
+// Keep only IDs in the host-managed cache. Rights and stream URLs must be
+// checked again on every use, including the first play after a restart.
+const CACHE_FILE = 'matching/official-v4.json';
+const TTL = 7 * 86400000;
+let cacheGeneration = 0;
+
+export function clearOfficialCache() {
+  cacheGeneration++;
+  try { globalThis.host?.cache?.remove?.(CACHE_FILE); } catch { /* Best effort. */ }
+}
+
+export function officialCache(scope) {
+  const generation = cacheGeneration;
+  const api = globalThis.host;
+  const digest = key => api.crypto.md5(JSON.stringify([scope, key]));
+  function entries() {
+    const raw = api.cache.readText(CACHE_FILE);
+    let rows;
+    try { rows = JSON.parse(raw || '[]'); } catch { return []; }
+    const now = Date.now();
+    return Array.isArray(rows) ? rows.filter(row => row && typeof row.key === 'string' &&
+      typeof row.targetId === 'string' && row.targetId && typeof row.accountId === 'string' &&
+      Number.isFinite(row.at) && row.at <= now && now - row.at < TTL).slice(-300) : [];
+  }
+  function update(key, targetId, accountId) {
+    if (generation !== cacheGeneration) return;
+    try {
+      const id = digest(key);
+      const rows = entries().filter(row => row.key !== id);
+      if (targetId) rows.push({ key: id, targetId: String(targetId), accountId: String(accountId || ''), at: Date.now() });
+      api.cache.write(CACHE_FILE, JSON.stringify(rows.slice(-300)));
+    } catch { /* A full or disabled cache must not interrupt playback. */ }
+  }
+  return {
+    get(key) {
+      if (generation !== cacheGeneration) return null;
+      try {
+        const id = digest(key);
+        return entries().find(row => row.key === id) || null;
+      } catch { return null; }
+    },
+    put: update,
+    delete(key) { update(key, null); },
+  };
 }
