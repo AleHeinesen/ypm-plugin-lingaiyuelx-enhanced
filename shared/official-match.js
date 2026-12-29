@@ -302,11 +302,44 @@ export function scoreOfficialCandidate(detail, track) {
   return score;
 }
 
+function yearOf(value) {
+  if (value == null || value === '') return 0;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1900 && value <= 2100) return Math.trunc(value);
+  const match = /(?:^|\D)((?:19|20|21)\d{2})(?:\D|$)/.exec(String(value));
+  if (!match) return 0;
+  const year = Number(match[1]);
+  return year >= 1900 && year <= 2100 ? year : 0;
+}
+
+function candidateYear(track) {
+  return yearOf(track?.year) || yearOf(track?.album?.released);
+}
+
+function candidateAlbumId(track) {
+  const value = track?.album?.id;
+  if (value == null) return '';
+  return String(value).trim();
+}
+
+function trimIsrc(value) {
+  return String(value || '').trim().toUpperCase();
+}
+
+export function rankOfficialSearchResult(detail, result, limit = 3) {
+  if (result?.partial) return [];
+  return rankOfficialCandidates(detail, result?.tracks || [], limit);
+}
+
 export function rankOfficialCandidates(detail, tracks, limit = 3) {
   const ranked = [];
   const seen = new Set();
   const max = Math.max(1, Number(limit) || 3);
-  (Array.isArray(tracks) ? tracks : []).forEach((track, index) => {
+  const list = Array.isArray(tracks) ? tracks : [];
+  const trackById = new Map();
+  for (const track of list) {
+    if (track && track.id != null) trackById.set(String(track.id), track);
+  }
+  list.forEach((track, index) => {
     const score = scoreOfficialCandidate(detail, track);
     if (score < 80) return;
     const id = String(track.id);
@@ -315,7 +348,41 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
     ranked.push({ id, score, index });
   });
   ranked.sort((a, b) => (b.score - a.score) || (a.index - b.index));
-  return ranked.slice(0, max).map(({ id, score }) => ({ id, score }));
+
+  // ISRC 精确命中时唯一标识录音版本，优先保留；search 结果通常不带 isrc，取不到就不走该分支。
+  const isrc = trimIsrc(detail?.isrc);
+  if (isrc) {
+    const isrcMatched = ranked.filter(({ id }) => trimIsrc(trackById.get(id)?.isrc) === isrc);
+    if (isrcMatched.length) {
+      return isrcMatched.slice(0, max).map(({ id, score }) => ({ id, score }));
+    }
+  }
+
+  // 年份收敛：剔除已知年份且与目标相差超过 1 年的再版/重制候选。
+  const targetYear = yearOf(detail?.year) || yearOf(detail?.album?.released);
+  let filtered = ranked;
+  if (targetYear) {
+    filtered = ranked.filter(({ id }) => {
+      const year = candidateYear(trackById.get(id));
+      return !year || Math.abs(year - targetYear) <= 1;
+    });
+  }
+
+  // 专辑收敛：跨专辑候选只保留最高分候选所属专辑，避免多个不同专辑版本混进尝试队列。
+  if (filtered.length > 1) {
+    const topAlbum = candidateAlbumId(trackById.get(filtered[0].id));
+    if (topAlbum) {
+      const hasOtherAlbum = filtered.slice(1).some(({ id }) => {
+        const albumId = candidateAlbumId(trackById.get(id));
+        return albumId && albumId !== topAlbum;
+      });
+      if (hasOtherAlbum) {
+        filtered = filtered.filter(({ id }) => candidateAlbumId(trackById.get(id)) === topAlbum);
+      }
+    }
+  }
+
+  return filtered.slice(0, max).map(({ id, score }) => ({ id, score }));
 }
 
 function artistAliasTokens(value) {

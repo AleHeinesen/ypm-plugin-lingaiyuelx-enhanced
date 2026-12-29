@@ -14,7 +14,7 @@ import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
 import { HOST_STREAM_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
-import { rankOfficialCandidates } from './shared/official-match.js';
+import { rankOfficialSearchResult } from './shared/official-match.js';
 import { fallbackEnabled } from './shared/policy.js';
 import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
@@ -1062,7 +1062,7 @@ async function findOfficialMatches(target, detail, deadline) {
     query: [detail.title, queryArtist(detail.artist)].filter(Boolean).join(' '),
     kind: 'tracks', offset: 0, deadline,
   });
-  return rankOfficialCandidates(detail, result?.tracks || []);
+  return rankOfficialSearchResult(detail, result);
 }
 
 function definitiveBridgeError(error) {

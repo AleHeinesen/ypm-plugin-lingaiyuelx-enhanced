@@ -1821,17 +1821,42 @@ export async function similar({ id: value } = {}) {
   return (r.songs || []).map((x) => model.track(x)).filter(Boolean);
 }
 
-/** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
+/** 与模型 date() 一致按 UTC 取 4 位发行年份，无效值返回 0。 */
+function yearFromTime(value) {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return 0;
+  const year = d.getUTCFullYear();
+  return year >= 1900 && year <= 2100 ? year : 0;
+}
+
+/** 回落取址需要歌名、歌手和时长；额外返回官方匹配用的版本/年份/专辑元数据，失败返回 null */
 export async function detail(value, options = {}) {
   try {
     const songId = id(value);
     const j = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: remainingMs(options?.deadline) });
     const song = j.songs?.[0];
     if (!song) return null;
+    const rawArtists = song.ar || song.artists || [];
+    const artists = rawArtists.map((x) => x?.name).filter(Boolean);
+    const rawAlbum = song.al || song.album || {};
+    const albumId = rawAlbum.id != null ? String(rawAlbum.id) : "";
+    const publishTime = rawAlbum.publishTime ?? song.publishTime ?? 0;
+    const aliases = Array.isArray(song.alia) ? song.alia.filter(Boolean) : [];
     return {
       title: song.name || "",
-      artist: (song.ar || []).map((x) => x.name).filter(Boolean).join(" / "),
+      artist: artists.join(" / "),
       duration: Math.round((song.dt || 0) / 1000),
+      artists,
+      album: rawAlbum.name || "",
+      albumId,
+      trackNo: song.no ?? 0,
+      disc: song.cd ?? 0,
+      aliases,
+      isrc: song.isrc ? String(song.isrc) : "",
+      durationMs: Number(song.dt) || 0,
+      year: yearFromTime(publishTime),
     };
   } catch (_) {
     return null;
