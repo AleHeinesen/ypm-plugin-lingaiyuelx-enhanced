@@ -99,3 +99,67 @@ test('a maintenance task started before clear cannot restore its old state', asy
   await new Promise(resolve => setTimeout(resolve, 30));
   assert.equal(cache.readText('auto-maintenance.json'), null);
 });
+
+test('official identities survive a reload and obey eviction, expiry and clear', async t => {
+  const { start, prefs } = fixture(t);
+  prefs(300000, 1000000);
+  start();
+  const a = await import('../shared/official-match.js?first');
+  const b = await import('../shared/official-match.js?restart');
+  const key = 'v4:netease>qq:123';
+  const now = Date.now();
+  const restore = Date.now;
+  t.after(() => { Date.now = restore; });
+  Date.now = () => now;
+  assert.equal(typeof a.officialCache, 'function');
+  const first = a.officialCache('account-A');
+  first.put(key, 'mid', 'preferred');
+  const second = b.officialCache('account-A');
+  assert.equal(second.get(key).targetId, 'mid');
+  assert.equal(b.officialCache('account-B').get(key), null);
+  assert.equal(second.get('v4:qq>netease:123'), null);
+  Date.now = () => now + 8 * 86400000;
+  assert.equal(second.get(key), null);
+  second.put(key, 'refreshed');
+  assert.equal(second.get(key).targetId, 'refreshed');
+  b.clearOfficialCache();
+  second.put(key, 'late');
+  assert.equal(b.officialCache('account-A').get(key), null);
+  const resumed = b.officialCache('account-A');
+  resumed.put(key, 'third');
+  host.cache.clear();
+  assert.equal(resumed.get(key), null);
+  prefs(10, 20);
+  resumed.put(key, 'over-quota');
+  assert.equal(resumed.get(key), null);
+});
+
+test('corrupt identity files can be repopulated by a successful search', async t => {
+  const { start } = fixture(t);
+  const { cache } = start();
+  const { officialCache } = await import('../shared/official-match.js');
+  const store = officialCache('account-A');
+  cache.write('matching/official-v4.json', '{broken');
+  assert.equal(store.get('key'), null);
+  store.put('key', 'fresh');
+  assert.equal(store.get('key')?.targetId, 'fresh');
+});
+
+test('official matching checks editions even with an older host', async t => {
+  const { start } = fixture(t);
+  start();
+  const { rankOfficialCandidates } = await import('../shared/official-match.js');
+  const detail = { title: 'Winter', artist: 'Nova', duration: 180, year: 2015 };
+  const rows = ['a', 'b'].map(id => ({
+    id, name: 'Winter', artists: [{name: 'Nova'}], duration: 180000, album: {id, name: 'Rain'},
+  }));
+  for (const bridge of [undefined, (_, tracks) => tracks.map(({id}) => ({id, confident:true,score:100}))]) {
+    host.matchTracks = bridge;
+    assert.deepEqual(rankOfficialCandidates(detail, rows), []);
+    rows[0].year = 2015;
+    rows[1].year = 2020;
+    assert.deepEqual(rankOfficialCandidates(detail, rows).map(r => r.id), ['a']);
+    delete rows[0].year;
+    delete rows[1].year;
+  }
+});

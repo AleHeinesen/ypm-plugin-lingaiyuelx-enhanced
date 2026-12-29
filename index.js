@@ -15,7 +15,7 @@ import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
 import { HOST_STREAM_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
-import { rankOfficialSearchResult } from './shared/official-match.js';
+import { rankOfficialSearchResult, officialCache, clearOfficialCache } from './shared/official-match.js';
 import { fallbackEnabled } from './shared/policy.js';
 import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
@@ -1193,10 +1193,6 @@ export async function dislike({ id: value, station: stationId } = {}) {
   return api.dislike({ id, station: stationId });
 }
 
-// 只缓存跨平台歌曲编号，不缓存会过期的播放地址；最多保留 300 首。
-const officialMatches = new Map();
-const OFFICIAL_MATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const OFFICIAL_MATCH_LIMIT = 300;
 const OFFICIAL_BRIDGE_DEADLINE_MS = 1500;
 const OFFICIAL_ACCOUNT_ATTEMPT_MS = 4000;
 const OFFICIAL_AUTO_BUDGET_MS = 12000;
@@ -1244,7 +1240,7 @@ function officialAccountSkipError(item) {
 }
 
 function officialMatchKey(provider, target, id) {
-  return 'match3:' + provider + '>' + target + ':' + id;
+  return 'match4:' + provider + '>' + target + ':' + id;
 }
 
 function queryArtist(value) {
@@ -1371,13 +1367,6 @@ function handleTrackStart(trackId) {
 // 预取提示兜底：宿主未回调 playback/nowPlaying 时，由开播观察器轮询当前曲目后补发
 setNoticeStartHandler(handleTrackStart);
 
-function rememberOfficialMatch(key, targetId, accountId = '') {
-  if (!officialMatches.has(key) && officialMatches.size >= OFFICIAL_MATCH_LIMIT) {
-    officialMatches.delete(officialMatches.keys().next().value);
-  }
-  officialMatches.set(key, { targetId, accountId, at: Date.now() });
-}
-
 function accountsForProvider(provider) {
   const activeId = accountStore.activeId(provider);
   if (!activeId) return [];
@@ -1438,7 +1427,7 @@ async function tryStreamAccounts(api, params, accounts, deadline, preferredId = 
   return { result: null, account: null, position: 0, attempts, error: firstError, unavailableError };
 }
 
-async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, prefetch = false, bypassFailureCache = false }) {
+async function tryAutoOfficial({ officialMatches, provider, id, quality, deadline, noticeId, prefetch = false, bypassFailureCache = false }) {
   const target = otherProvider(provider);
   const accountOptions = { prefetch, bypassFailureCache };
   const reserve = enabled() ? Math.min(deadline, Date.now() + OFFICIAL_AUTO_BUDGET_MS) : deadline;
@@ -1486,31 +1475,26 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
   let skipTargetId = '';
   const cached = officialMatches.get(cacheKey);
   if (cached) {
-    if (Date.now() - cached.at >= OFFICIAL_MATCH_TTL_MS) {
+    const cachedTry = await tryStreamAccounts(
+      targetApi,
+      { id: cached.targetId, quality },
+      targetAccounts,
+      reserve,
+      cached.accountId,
+      target,
+      accountOptions,
+    );
+    if (cachedTry.result) {
+      console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+      await notifyOfficialBridge(noticeId, target, cachedTry.account || accountStore.current(target), cachedTry.result);
+      return { result: cachedTry.result };
+    }
+    skipTargetId = cached.targetId;
+    firstError = firstError || cachedTry.error;
+    unavailableError = unavailableError || cachedTry.unavailableError;
+    if (cachedTry.unavailableError || ['signIn', 'unsupported'].includes(cachedTry.error?.code)) {
       officialMatches.delete(cacheKey);
-    } else {
-      const cachedTry = await tryStreamAccounts(
-        targetApi,
-        { id: cached.targetId, quality: readQuality(target, quality) },
-        targetAccounts,
-        reserve,
-        cached.accountId,
-        target,
-        accountOptions,
-      );
-      if (cachedTry.result) {
-        rememberOfficialMatch(cacheKey, cached.targetId, cachedTry.account?.id || '');
-        console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
-        await notifyOfficialBridge(noticeId, target, cachedTry.account || accountStore.current(target), cachedTry.result);
-        return { result: cachedTry.result };
-      }
-      skipTargetId = cached.targetId;
-      firstError = firstError || cachedTry.error;
-      unavailableError = unavailableError || cachedTry.unavailableError;
-      if (cachedTry.unavailableError || ['signIn', 'unsupported'].includes(cachedTry.error?.code)) {
-        officialMatches.delete(cacheKey);
-        console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId);
-      }
+      console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId);
     }
   }
 
@@ -1553,7 +1537,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
       accountOptions,
     );
     if (targetTry.result) {
-      rememberOfficialMatch(cacheKey, match.id, targetTry.account?.id || '');
+      officialMatches.put(cacheKey, match.id, targetTry.account?.id || '');
       const accountNote = targetTry.account ? '，第 ' + targetTry.position + ' 个账号' : '';
       console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
         '（匹配分 ' + match.score + accountNote + '）');
@@ -1568,7 +1552,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
 }
 
 /** 用歌曲原平台的元数据匹配目标平台，再走该平台现有的会员取址与音质校验。 */
-async function tryOtherOfficial({ provider, target, id, quality, deadline, noticeId }) {
+async function tryOtherOfficial({ officialMatches, provider, target, id, quality, deadline, noticeId }) {
   if (remainingMs(deadline) < 2500) return null;
   if (!PROVIDERS.includes(target) || target === provider) return null;
   const targetApi = registry[target];
@@ -1578,20 +1562,16 @@ async function tryOtherOfficial({ provider, target, id, quality, deadline, notic
   const cacheKey = officialMatchKey(provider, target, id);
   const cached = officialMatches.get(cacheKey);
   if (cached) {
-    if (Date.now() - cached.at >= OFFICIAL_MATCH_TTL_MS) {
+    try {
+      console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+      const result = await targetApi.stream({ id: cached.targetId, quality: readQuality(target, quality), deadline });
+      await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
+      return result;
+    } catch (e) {
+      if (!definitiveBridgeError(e)) throw e;
       officialMatches.delete(cacheKey);
-    } else {
-      try {
-        console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
-        const result = await targetApi.stream({ id: cached.targetId, quality: readQuality(target, quality), deadline });
-        await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
-        return result;
-      } catch (e) {
-        if (!definitiveBridgeError(e)) throw e;
-        officialMatches.delete(cacheKey);
-        console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId + '（' + (e?.message || e) + '）');
-        if (e?.code !== 'unavailable') throw e;
-      }
+      console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId + '（' + (e?.message || e) + '）');
+      if (e?.code !== 'unavailable') throw e;
     }
   }
 
@@ -1610,7 +1590,7 @@ async function tryOtherOfficial({ provider, target, id, quality, deadline, notic
     if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
     try {
       const result = await targetApi.stream({ id: match.id, quality: readQuality(target, quality), deadline });
-      rememberOfficialMatch(cacheKey, match.id, accountStore.activeId(target) || '');
+      officialMatches.put(cacheKey, match.id, accountStore.activeId(target) || '');
       console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
         '（匹配分 ' + match.score + '）');
       await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
@@ -1757,6 +1737,7 @@ function sleepStreamRetry(ms) {
 export async function clearCache() {
   luoxue.cancelAutoMaintenance();
   clearDiagnosticBuffer();
+  clearOfficialCache();
   recentStreamResults.clear();
   luoxue.clearRuntimeRouteCache();
   clearNoticeCache();
@@ -1792,9 +1773,10 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
     if (!silent) await streamSelected({ id: value, quality });
     return cloneStreamResult(result);
   }
+  const officialMatches = officialCache(activeAccountStamp());
   const notice = { trackId: value, silent };
   let shared;
-  shared = streamOnce({ id: value, quality, silent, live, notice }).then((result) => {
+  shared = streamOnce({ id: value, quality, silent, live, notice, officialMatches }).then((result) => {
     rememberRecentStream(key, result, notice.announce);
     return result;
   }).finally(() => {
@@ -1815,7 +1797,7 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
  * 现场播放（当前曲=请求曲）首次解析失败后会在有限宽限预算内自动重试一次；
  * 预取请求（当前曲≠请求曲或当前曲未知/silent）不重试、不弹错、不喂失败统计。
  */
-async function streamOnce({ id: value, quality = '', silent = false, live = null, notice }) {
+async function streamOnce({ id: value, quality = '', silent = false, live = null, notice, officialMatches }) {
   const { provider, api, id } = target(value);
   const noticeId = silent ? notice : value;
   const liveContext = typeof live === 'boolean' ? live : await streamNoticeLive(value, silent);
@@ -1826,7 +1808,7 @@ async function streamOnce({ id: value, quality = '', silent = false, live = null
     const prefetch = !liveContext;
     const bridgeMode = officialBridgeMode();
     if (bridgeMode === 'auto' && !String(id).startsWith('podcast-program:')) {
-      const auto = await tryAutoOfficial({
+      const auto = await tryAutoOfficial({ officialMatches,
         provider, id, quality, deadline, noticeId,
         prefetch, bypassFailureCache: retryBypass,
       }).catch((e) => ({
@@ -1847,7 +1829,7 @@ async function streamOnce({ id: value, quality = '', silent = false, live = null
     const tryBridge = async (budget, target) => {
       if (bridgeMode === 'off' || !target) return null;
       try {
-        return await tryOtherOfficial({ provider, target, id, quality, deadline: budget, noticeId });
+        return await tryOtherOfficial({ officialMatches, provider, target, id, quality, deadline: budget, noticeId });
       } catch (e) {
         console.warn('[official-bridge] ' + target + ' 官方取址失败：' + (e?.message || e));
         return null;

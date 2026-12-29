@@ -1,3 +1,5 @@
+import { getHost } from './host-context.js';
+
 const VERSION_PATTERNS = [
   ['live', /(?:^|[^a-z0-9])live(?:[^a-z0-9]|$)|现场版?|演唱會|演唱会/iu],
   ['remix', /(?:^|[^a-z0-9])remix(?:[^a-z0-9]|$)|混音版?/iu],
@@ -330,14 +332,33 @@ export function rankOfficialSearchResult(detail, result, limit = 3) {
   return rankOfficialCandidates(detail, result?.tracks || [], limit);
 }
 
+// Older hosts may consider same-title pressings interchangeable. Keep
+// only candidates with a compatible year and a single destination album.
+function consistentEditions(detail, tracks, ranked) {
+  const year = row => Number(row?.year) || Number(String(row?.album?.released || '').slice(0, 4));
+  const from = year(detail);
+  const byId = new Map(tracks.map(row => [String(row?.id), row]));
+  const codes = ranked.filter(row => row.path === 'isrc');
+  if (codes.length) return codes;
+  const albums = new Set();
+  const eligible = ranked.filter(row => {
+    const track = byId.get(String(row.id));
+    if (!track || (from && year(track) && Math.abs(from - year(track)) > 1)) return false;
+    if (track.album?.id) albums.add(String(track.album.id));
+    return true;
+  });
+  return albums.size > 1 ? [] : eligible;
+}
+
 export function rankOfficialCandidates(detail, tracks, limit = 3) {
-  if (typeof globalThis.host?.matchTracks === 'function') {
+  if (typeof getHost()?.matchTracks === 'function') {
     const target = {
-      name: detail.title, album: detail.album, duration: Math.round(Number(detail.duration || 0) * 1000),
+      name: detail.title, album: detail.album, duration: detail.durationMs || Math.round(Number(detail.duration || 0) * 1000),
       artists: detail.artists || String(detail.artist || '').split(/\s+[\/&]\s+|[、,，]/).filter(Boolean),
-      isrc: detail.isrc, trackNo: detail.trackNo, disc: detail.disc,
+      isrc: detail.isrc, trackNo: detail.trackNo, disc: detail.disc, year: detail.year, aliases: detail.aliases,
     };
-    return globalThis.host.matchTracks(target, tracks).filter(row => row.confident)
+    const ranked = getHost().matchTracks(target, tracks).filter(row => row.confident);
+    return consistentEditions(detail, tracks, ranked)
       .slice(0, Math.max(1, Number(limit) || 3)).map(({ id, score }) => ({ id, score }));
   }
   const ranked = [];
@@ -381,6 +402,16 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
 
   // 专辑收敛：跨专辑候选只保留最高分候选所属专辑，避免多个不同专辑版本混进尝试队列；
   // 专辑未知（albumId 为空）的候选保留，不连带删除。
+  // Identical labels on different album IDs do not identify a pressing.
+  const namedAlbums = new Map();
+  for (const { id } of filtered) {
+    const track = trackById.get(id);
+    const label = compactText(track?.album?.name || '');
+    const album = candidateAlbumId(track);
+    if (!label || !album) continue;
+    if (namedAlbums.has(label) && namedAlbums.get(label) !== album) return [];
+    namedAlbums.set(label, album);
+  }
   if (filtered.length > 1) {
     const topAlbum = candidateAlbumId(trackById.get(filtered[0].id));
     if (topAlbum) {
@@ -458,4 +489,67 @@ export function scoreCrossSourceCandidate(meta, candidate) {
   const durationScore = gap <= 1 ? 20 : gap <= 2 ? 12 : 6;
   const score = titleScore + artistScore + durationScore;
   return score >= 130 ? score : -1;
+}
+
+// Keep only IDs in the host-managed cache. Rights and stream URLs must be
+// checked again on every use, including the first play after a restart.
+const CACHE_FILE = 'matching/official-v4.json';
+const TTL = 7 * 86400000;
+let cacheGeneration = 0;
+let transientCaches = new WeakMap();
+
+function identityStorage(api) {
+  if (api?.cache?.readText && api.cache.write) return api.cache;
+  // Older hosts have no persistent cache. Keep only this host's recent IDs.
+  if (!api) return null;
+  if (!transientCaches.has(api)) {
+    let data = '';
+    transientCaches.set(api, { readText: () => data, write: (_, value) => { data = value; } });
+  }
+  return transientCaches.get(api);
+}
+
+export function clearOfficialCache() {
+  cacheGeneration++;
+  transientCaches = new WeakMap();
+  try { getHost()?.cache?.remove?.(CACHE_FILE); } catch { /* Best effort. */ }
+}
+
+export function officialCache(scope) {
+  const generation = cacheGeneration;
+  const api = getHost();
+  const storage = identityStorage(api);
+  const digest = key => {
+    const value = JSON.stringify([scope, key]);
+    return storage === api?.cache ? api.crypto.md5(value) : value;
+  };
+  function entries() {
+    const raw = storage.readText(CACHE_FILE);
+    let rows;
+    try { rows = JSON.parse(raw || '[]'); } catch { return []; }
+    const now = Date.now();
+    return Array.isArray(rows) ? rows.filter(row => row && typeof row.key === 'string' &&
+      typeof row.targetId === 'string' && row.targetId && typeof row.accountId === 'string' &&
+      Number.isFinite(row.at) && row.at <= now && now - row.at < TTL).slice(-300) : [];
+  }
+  function update(key, targetId, accountId) {
+    if (generation !== cacheGeneration) return;
+    try {
+      const id = digest(key);
+      const rows = entries().filter(row => row.key !== id);
+      if (targetId) rows.push({ key: id, targetId: String(targetId), accountId: String(accountId || ''), at: Date.now() });
+      storage.write(CACHE_FILE, JSON.stringify(rows.slice(-300)));
+    } catch { /* A full or disabled cache must not interrupt playback. */ }
+  }
+  return {
+    get(key) {
+      if (generation !== cacheGeneration) return null;
+      try {
+        const id = digest(key);
+        return entries().find(row => row.key === id) || null;
+      } catch { return null; }
+    },
+    put: update,
+    delete(key) { update(key, null); },
+  };
 }
