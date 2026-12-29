@@ -1,92 +1,93 @@
 > 本插件不提供、不分发任何音频内容、仅作研习用途、请遵守各平台的服务条款，勿用于商业用途。
 > 特别说明：本次更新五个内置音源订阅，第一次加载插件时会同步最新订阅和快速检查生成音源路由表，视网络连接速度，您可能需要等待一定时间完成自检才能获得完整音源支持体验。当然，您也可以直接授权插件node进程能力，打开web控制台手动管理音源能力。
 
-# 小林的音源扩展 1.0.8 发布说明
+# 小林的音源扩展 1.0.9 发布说明
 
-- **版本**：1.0.8
-- **发布日期**：2026-12-26
+- **版本**：1.0.9
+- **发布日期**：2026-12-29
 - **适用宿主**：YesPlayMusic 3.2.0 或更高
 - **平台**：网易云音乐 / QQ 音乐双平台
 - **插件 ID**：`multisource`
 
 ## 版本概览
 
-1.0.8 是 1.0.7 之后的一次大型综合更新，汇总合并了原 PR #18–#27 的功能与稳定性改动及后续新增修复（统一由 PR #28 合并，合并提交 `940a374`），并在发版前并入上下游小改 PR #29（合并提交 `90222e8`）。
+1.0.9 是 1.0.8 之后的正式更新，汇总合入 PR #30–#39：修复 1.0.8 质检发现的安全与回落问题，新增网易云 + QQ 官方取址下载、网易云发现页增强与罗马音歌词，修复评论翻页，并吸收两轮社区改动（嵌套 ID、QQ 歌单排序、QQ 探测、登录态竞态、官方匹配版本收敛等）。
 
-本轮聚焦「洛雪音源可治理、可观测、可兜底」：支持混淆音源的动态校验和黑盒后端管理，上线通用跨平台同曲兜底与严格匹配，修复未知/慢源取址、评测预算与提示漏报问题，并在插件设置中提供 5 个内置音源直选；同时升级了控制台 UI、评测与后端健康面板。
+本轮重点提升**安全性、下载能力、社区兼容与播放稳定性**：脚本执行彻底隔离、控制台本地接口加固、下载仅走官方 provider 且强制登录、切号与登录态竞态不再误杀会话。
 
-## 1.0.8 更新内容
+## 1.0.9 更新内容
 
-### 洛雪音源：混淆源支持与黑盒后端治理
+### 安全与稳定性加固（PR #31、#32）
 
-- 支持直接导入/订阅混淆（obfuscated）洛雪音源：用真实沙箱动态校验替代静态明文正则检测；新增动态探测超时与脚本体积限制，未变更脚本不重复探测。
-- 新增**黑盒后端管理**：无需反混淆即可自动发现音源内实际请求的后端（host + path），按后端统计调用/成功/失败/耗时/延迟归因，支持单后端禁用、冷却、限流与恢复；提供持久化策略文件。
-- 新增持久化 **autoSkip 软隔离**：连续失败后端自动进入冷却/退避，成功后恢复；支持冷却 TTL、半开复检、一键禁用/启用与批量操作；禁用策略跨重启保留。
-- 新增后端健康状态与控制台面板：显示后端来源/平台路由、动态多后端计数、统计分析、可折叠列表、一键复检、跨源去重与统计合并；控制台支持选中后端评测、应用评测结果（仅保留成功/仅失败）与反选。
-- 自动检查与评测适配动态多后端：按平台/质量路由自动跳过已证实失败的后端，超时后若动态多后端证据成立则自动重试一次；超时/放弃的迟到结果不污染成功统计与路由归因。
-- 同源 `musicUrl` 串行 handler 增加看门狗，避免脚本 handler 永不 settle 时阻塞后续同源请求；队列/取消/卸载能正确释放资源；Node 控制台使用独立 `vm` realm 执行脚本并按请求代次隔离旧请求与宿主对象。
+- **洛雪脚本隔离（质检 P0 修复）**：混淆/自定义洛雪脚本的探测与执行统一走隔离沙箱并 fail-closed；无 `node:vm` 的 QuickJS 路径不再暴露 `host`、`process` 等危险全局，防止第三方音源脚本读取插件凭据文件；补充安全回归测试。
+- **官方取址回落矩阵统一**：官方取址失败的回落条件统一判定，不再仅限 `unavailable`，按失败类型决定是否回落洛雪音源，与文档说明一致。
+- **控制台本地接口加固**：`127.0.0.1:47800` 写入与敏感接口增加 Host / Origin / Referer / Sec-Fetch-Site / JSON Content-Type / 1 MB 请求体上限校验，防止跨站请求触发本地写操作。
+- **URL 导入安全**：GitHub 仓库 / 脚本直链导入统一校验 HTTPS、拦截私网与回环地址、限制重定向跳数与响应大小，并标记自定义来源与内置订阅隔离。
+- **日志脱敏与轮转**：探测/诊断日志限制 2 MB 轮转，对 Bearer、Cookie 多值等敏感信息做脱敏；`streamNoticeLive` 不再错误降级。
 
-### 跨平台同曲兜底与严格匹配
+### 音乐下载（网易云 / QQ 官方取址，PR #36）
 
-- 新增通用跨平台同曲兜底：原平台取址失败后，按歌名/歌手/时长严格匹配其它平台的同曲候选，再交由当前音源取址；支持酷我/网易云/QQ/酷狗/咪咕等平台适配（汽水无安全搜索时跳过）。
-- 对齐移动端搜索参数与返回解析：修复酷我移动搜索漏召回、咪咕嵌套数据解析；严格匹配支持剥离影视作品说明尾缀（如「-《……》电视剧主题曲」），同时保护 Live/Remix/DJ/伴奏/纯音乐/Cover/TV版/片段/铃声等版本标记，避免错配其它版本。
-- 同档位质量别名回退：`flac` 失败时在同一无损档自动尝试 `flac24bit`（及 `hires` 等等价别名），不再因归一后只取第一个类型而错过可播源；固定无损档不会降到有损档。
-- 取址超时与预算治理：单次脚本取址超时由 5 秒放宽至 9 秒（配套 watchdog 11 秒），以覆盖慢速但可成功的源；同时保留整体预算上限与流式重试约束。
-- 迟到成功复用：共享取址请求等待超时后不再立刻判失败；现场播放可继续等待同一共享请求的晚到成功结果，避免「已返回有效地址但前台先报错跳过」；跨平台命中提示会标注实际平台（如「酷我」）。
-- 同曲同档 in-flight 去重与失败摘要：同一歌曲/档位的并发取址合并为一次共享请求；失败摘要日志按后端输出状态、耗时与脱敏后的响应片段，排除过期/重复请求，便于定位风控与后端故障。
-- 修正同源串行队列中的并发归因，过滤异常响应与试听片段，仅接受真实音频 Range/魔数校验达标的结果；控制台检查/评测为跨平台兜底预留独立预算，并在兜底阶段放行对应平台已启用后端（原生阶段仍严格限制所选后端）。
+- 播放器歌曲右键新增「下载歌曲」，任务进入本地 Node 控制台队列；控制台「音乐下载」页可查看进度（排队 / 解析 / 下载 / 完成 / 失败）、取消、重试、清空，并可设置下载目录（默认 `~/Music/YesPlayMusic`）。
+- **仅支持网易云音乐与 QQ 音乐**，取址只调用当前登录账号对应平台官方 provider 的 `stream()`，不经过洛雪音源、跨平台兜底或桥接回退链；下载前强制要求对应平台已登录。
+- 音质跟随插件全局音质设置；一期只下载音频文件（不含歌词、封面、标签、断点续传）。
+- 安全约束：下载链接及每一跳重定向校验协议、官方 CDN 域名、端口、私网/环回与 DNS；不向 CDN 携带登录 Cookie；限制 512 MB；校验 Content-Type 与音频魔数（MP3 / FLAC / OGG / M4A / WAV），拒绝错误页与非音频内容写入。
+- 队列并发 2、未完成任务上限 50；文件先写 `<文件名>.ypm-part` 完成后原子独占重命名，只清理自身残留临时文件；文件名清洗 Windows 非法字符与保留名。
+- **合规提示**：VIP / 付费 / 试听曲目不会绕过平台限制，无法完整获取时明确失败且不写文件。
 
-### 内置音源直选与控制台交互
+### 网易云音乐（PR #30、#33、#34、#35）
 
-- 插件设置「音源来源」新增 5 个内置音源直选：
-  - `六源合一`（`hebijunge/musicfree-plugins`）
-  - `Dialen音源`（`dialen2/lx-music-source`）
-  - `拾光音源`（`Miao-moe/Lumen-Music-Source`）
-  - `liuyunss/LX-source`
-  - `pdone/lx-music-source`
-- 原「手动」选项更名为 **「控制台指定平台」**，继续使用控制台选择的单个指定音源。
-- **默认音源来源恢复为「自动」**：自动加载全部已启用音源并按可用路由回落；插件设置页/全新配置均默认 `auto`。
-- 内置音源选择严格限制在对应内置订阅仓库组内加载与尝试，不混入自定义导入副本或组外音源；多脚本内置仓库按组内路由/档位回落。
-- 控制台「接入方式」按新语义展示：fresh 默认直接显示「自动」，右侧「控制台指定音源」在自动/内置模式下置灰不可点并提示对应状态；仅「控制台指定平台」时可选择指定音源。
-- 修复预取命中提示漏报：通知观察器以更短间隔覆盖 pending + notice memory，支持重启/缓存/历史 memory-only 曲目开播、快速切歌与重播提示；平台提示文案统一为直接平台名（如「酷我」）。
-- 网易云音质代号对齐官方 App 名称（沉浸环绕声/超清母带/臻音全景声/高清臻音/High-Res/无损/极高等等），QQ 登录失效/会员提示更明确。
+- **云盘歌曲红心回退**：云盘曲调用 `/api/radio/like` 返回业务 400 时，先校验云盘曲归属与「我喜欢」歌单（`specialType === 5` 且 owner 匹配），再回退 `/api/playlist/manipulate/tracks` 单曲添加/移除并回读确认；保留正常红心路径与非云盘 400 原错误，切号安全并清理缓存与顺序基线。
+- **评论翻页修复**：适配宿主只传 `offset` 不传 `cursor` 的行为，按 offset 缓存并重放服务端 cursor 链，「热门」与「最新」评论均可继续加载下一页。
+- **罗马音歌词（数据层）**：歌词请求补齐参数以返回 `romalrc`，输出顶层与逐行 `romaji`，保留翻译与罗马音；隐藏翻译时仍保留罗马音。当前 YesPlayMusic 3.2.0 宿主尚未渲染 `romaji` 字段，数据已输出供后续宿主支持。
+- **发现页增强**：最新专辑支持地区筛选与分页、精品歌单（游标分页）、歌手榜、完整分类组，以及首页最新专辑/推荐歌手货架（从发现页标签进入）。
 
-### 控制台、曲库与体验
+### 控制台与终端（PR #37）
 
-- 控制台 UI 成熟度升级：默认折叠后端/共享后端面板并记忆展开状态，移除手动拖拽排序入口，优化布局、间距、响应式与滚动稳定性，轮询重绘不闪回/不丢焦点；保留排序 API 兼容。
-- 新增「跨平台搜索适配器」健康面板：按平台展示搜索熔断状态、连续失败数、冷却时间、半开试探、调用/成功/失败统计与最近错误；异常连续失败按 5/10/20/30 分钟退避，成功自动恢复。
-- 新增专辑列表分页（网易云/QQ 最多翻至 500 张）；热门评论优化加载下一页。
-- 自动维护增强：`refresh`/`pickAutoCheckJob` 等自动检查日志可见（开始/结果/本轮汇总），未测源 pending 兜底、失败源不重复尝试、固定档位校验实际档位；自动检查/评测结果写入健康路由表。
-- 增加监听器/状态日志与控制台诊断日志可观测性修复，修复多个静默 catch 吞错问题。
-- **QQ 付费/VIP 曲目 fallback 策略**：`requiresPaidPlay` 统一识别 `pay.pay_play` / `pay.payplay` / `pay_play` / `payplay` 及其 wrapper 外层字段；`unavailable` 统一使用 `playable` 策略——fallback 开启（默认）时付费/VIP 曲目仍可点击以尝试洛雪回落，关闭 fallback 时置灰不可播。
-- 新增根 `.gitattributes` 固定 `.sh`/`.py` 为 LF、`.bat` 为 CRLF；Windows 控制台启动时优先尝试 `Program Files` 下的 `node.exe`（x64/x86），再回退 PATH 中的 `node`。
+- 「打开终端 / 查看终端日志」统一复用右键菜单的终端命令实现，移除旧日志命令分支。
+- 修复 PowerShell / cmd 参数引用与变量展开风险：改用 PowerShell 单引号引用、直接传递参数数组；Windows 下用隐藏启动器打开可见 PowerShell（兼容 PowerShell 5.1），失败后依次回退 `pwsh` 与手动命令提示。
+- 控制台本地 `47800` 接口统一受 Host / Origin 等来源校验保护。
+
+### 社区改动吸纳（PR #38、#39）
+
+**嵌套 ID 命名空间与 QQ 歌单/探测（PR #38）**
+
+- 嵌套实体 ID（专辑/艺人等）统一加平台命名空间前缀，避免网易云与 QQ 的嵌套 ID 撞号导致跨平台误路由；裸 QQ MID 推断统一覆盖喜欢判断、事件目标、下载目标、曲目菜单与流缓存键等入口。
+- QQ 自建歌单按 `sortWeight` 稳定排序，「我喜欢」置顶；补齐边界排序保护。
+- QQ 音频探测优化：探测超时 2.5 秒、并发限流与耗时预算，连续切歌不互相排队拖慢；错误分层——仅超时允许洛雪回落，内容/地址类错误不回落；FLAC 容器头校验，2048 字节有界流式读取并在读完后取消响应体；重定向目标复验；大 ID3 标签的 MP3 不再被 `.flac` 校验误拒。
+
+**登录态竞态、官方匹配与 MP3 探测（PR #39）**
+
+- **网易云登录态竞态**：`api()` 对请求前 cookie 快照做 `MUSIC_U / __csrf` 一致性校验后才写回 Set-Cookie，迟到旧响应不再覆盖新会话；`account()` 在 `verify()` 途中遇到切号或新登录时不误标 `invalid`、不清空新会话；扫码登录跨轮携带二维码 cookie 链；`verify()` 写回同样受会话快照守卫。
+- **官方桥接匹配质量**：单曲详情补充专辑、艺人、年份、ISRC 等元数据（不改歌单列表精简模型）；候选匹配新增 ISRC 优先、年份差超 1 年软收敛（不把候选清空）、跨专辑收敛到最高分版本并保留未知专辑候选、搜索 `partial` 结果防御。
+- **MP3 探测修复**：无 Content-Length / 无 Xing 头的流式 MP3 也能按采样率与码率识别，并校验连续两帧合法帧头，避免把随机字节或错误页误判成 MP3；保留 2048 字节有界流式读取。
 
 ## 升级与兼容
 
-- 插件版本由 `1.0.7` 升级为 `1.0.8`，安装或更新后请重新加载插件。
-- 新增 5 个内置音源选项与 `manual`（控制台指定平台）；旧配置中 `sourceMode: "manual"` 继续有效并按「控制台指定平台」运行；未设置时默认为 `auto`。
-- 本轮新增/修改了控制台面板与后端治理统计文件（`luoxue/backends.json`、`backend-stats.json`、`health.json`、`evaluation.json` 等），均按原有数据目录保存，首次运行自动迁移/重建。
-- 控制台运行需要 Node.js 18+，并需在宿主插件权限中允许本插件运行本机程序（`node`）；若控制台未自动启动可手动确认权限后重载插件。
-- 跨平台兜底依赖各平台公开搜索接口，受网络/平台策略影响可能变化；当原平台返回有效地址时不会绕行兜底。
-- 9 个语言包（`zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`de`、`fr`、`es`、`ru`）相关文案保持 key 集合一致。
+- 插件版本由 `1.0.8` 升级为 `1.0.9`，安装或更新后请重新加载插件。
+- 下载功能需要本机 Node.js 18+ 与插件「允许运行本机程序」权限；不开启时下载任务不会执行、控制台无法自动启动（可手动运行 `console/启动管理控制台.bat` / `.sh`）。
+- 1.0.9 未引入新的音源模式；此前「自动 / 控制台指定平台 / 五个内置音源」配置与账号、歌单、缓存数据保持兼容。
+- 罗马音歌词需要后续宿主版本支持渲染，属宿主侧限制，不影响现有歌词显示。
 
 ## 验证记录
 
-- 自动化测试：在 `master` 合并 PR #28（`940a374`）与 PR #29（`90222e8`）后运行 `node --test tests/*.mjs`，**397 / 397 全部通过**（0 失败）；`node --check` 覆盖所有改动/入口 JS 通过；`git diff --check` 通过。
-- 本机测试与真机验证：本轮期间从 `1.0.7-local-128` 至 `1.0.7-local-140` 多次实装验证；覆盖《遗失的心跳》晚到成功 391ms、〈忘记时间〉8 秒慢源成功、`flac → flac24bit` 同档回退、跨平台酷我匹配（《够爱》酷我 id `285030`）、控制台评测两阶段预算与兜底 allowlist 放行、全新数据默认 `sourceMode=auto` 与内置订阅自动同步。
-- 评审状态：PR #28 经 `PR 评审` 多轮复审（后端治理、跨平台兜底、vm 隔离与标准 API 边界等），最终提交 `2632aaa` 判定 **P0=0 / P1=0 / P2=0，可合并**（[最终评审评论](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/28#issuecomment-8094904925)）；PR #29（QQ 付费/fallback、`.gitattributes`、Windows node 候选顺序）最终判定 **P0=0 / P1=0 / P2=0，可合并**（[评审评论](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/29#issuecomment-8096716372)）。
-- 上下游检查：发版前完成上下游只读审计（`upstream-downstream-audit-20261226.md`），未发现必须整包吸收的大型功能缺口；已将明确可合入的 QQ 付费/fallback 策略、`.gitattributes` 与 Windows 控制台 node 候选顺序作为 PR #29 合入，其它可选模型/登录类改动留待后续版本。
+- 全量测试：`node --test tests/*.mjs` **540 / 540 通过**（0 失败，0 跳过）；`node --check` 全部改动文件通过。
+- 评审记录：PR #30–#39 均完成评审与安全检查（云盘红心、QA 安全加固、评论翻页、罗马音、发现页、下载 MVP、终端命令、两轮社区吸纳），PR #39 经过二次增量复核，均判定无 P0/P1 阻断项后合并。
+- 本机验证：云盘红心回退按离线 mock 全覆盖；下载在本地控制台完成队列/进度/取消/失败路径验证；QQ 歌单排序、嵌套 ID 与社区第二轮吸纳由本机测试包实测；正式版 1.0.9 由合并提交 `83a1375` 打包产出。
+- 质检报告：`plugin-quality-audit-1.0.8-20261227.md` 指出的 P0/P1 已由 PR #31、#32 修复；社区候选审计报告见 `community-absorb-20261229-7c0d98a.md`、`community-absorb-r2-3198756.md`。
 
 ## 贡献者与致谢
 
-- [**@Linmord**](https://github.com/Linmord)：项目维护者，组织并完成 1.0.8 的聚合改动、评审修复、上下游检查与本机测试。
+- [**@Linmord**](https://github.com/Linmord)：项目维护者，完成 1.0.9 的评审修复、下载/发现页/评论翻页、安全加固与两轮社区吸纳整合。
+- 感谢社区参考实现与提交作者：
+  - [Yukikaze2233/ypm-plugin-netease-hifi](https://github.com/Yukikaze2233/ypm-plugin-netease-hifi)：云盘红心 400 回退与登录态竞态修复（`9e48265`、`21d3bec`）。
+  - [AleHeinesen/ypm-plugin-lingaiyuelx-enhanced](https://github.com/AleHeinesen/ypm-plugin-lingaiyuelx-enhanced)：嵌套 ID 命名空间、QQ 自建歌单 `sortWeight` 排序、QQ 音频探测、官方匹配版本收敛与 MP3 探测修复（`174211d`、`2278225`、`bd4ddfe`、`43a7bce`、`16f21ce`）。
+  - [MaHaoxuantb/ypmn-plugin-netease](https://github.com/MaHaoxuantb/ypmn-plugin-netease)：罗马音歌词 `romalrc` 思路参考（`7aecef6`）。
+  - 继续感谢既有上下游参考实现：[lymzzyh/ypm-plugin-netease](https://github.com/lymzzyh/ypm-plugin-netease)、[lymzzyh/ypm-plugin-qqmusic](https://github.com/lymzzyh/ypm-plugin-qqmusic)、[youradoptyd/ypm-plugin-netease](https://github.com/youradoptyd/ypm-plugin-netease)、[loiyan9527/ypm-plugin-lingaiyuelx](https://github.com/loiyan9527/ypm-plugin-lingaiyuelx)、[Srekr/ypm-plugin-lingaiyuelx](https://github.com/Srekr/ypm-plugin-lingaiyuelx) 以及五个内置洛雪订阅仓库。
 - 感谢洛雪生态与各内置订阅/音源项目：`liuyunss/LX-source`、`pdone/lx-music-source`、`dialen2/lx-music-source`、`Miao-moe/Lumen-Music-Source`、`hebijunge/musicfree-plugins`，以及 LX Music / YesPlayMusic 社区的开源实现与协议参考。
-- 感谢上下游参考实现：[youradoptyd/ypm-plugin-netease](https://github.com/youradoptyd/ypm-plugin-netease)、[lymzzyh/ypm-plugin-netease](https://github.com/lymzzyh/ypm-plugin-netease)、[lymzzyh/ypm-plugin-qqmusic](https://github.com/lymzzyh/ypm-plugin-qqmusic)、[loiyan9527/ypm-plugin-lingaiyuelx](https://github.com/loiyan9527/ypm-plugin-lingaiyuelx)、[Srekr/ypm-plugin-lingaiyuelx](https://github.com/Srekr/ypm-plugin-lingaiyuelx)。
 
 ## 相关链接
 
 - 项目主页：<https://github.com/Linmord/ypm-plugin-lingaiyuelx>
-- 上一正式版 1.0.7：<https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases/tag/v1.0.7>
-- 本轮主 PR：[#28](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/28)（汇总原 #18–#27 及新增改动）、[#29](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/29)（上下游小改）
-- 原堆叠 PR（已整合关闭）：#18–#27
+- 上一正式版 1.0.8：<https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases/tag/v1.0.8>
+- 本轮 PR：[#30](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/30)、[#31](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/31)、[#32](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/32)、[#33](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/33)、[#34](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/34)、[#35](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/35)、[#36](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/36)、[#37](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/37)、[#38](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/38)、[#39](https://github.com/Linmord/ypm-plugin-lingaiyuelx/pull/39)
 - 问题反馈：<https://github.com/Linmord/ypm-plugin-lingaiyuelx/issues>

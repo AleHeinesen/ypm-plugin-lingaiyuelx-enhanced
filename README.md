@@ -19,7 +19,7 @@
 
 - 需要 **YesPlayMusic 3.2.0 或更高**。
 - **Node.js 18+ 在打开控制台或使用音乐下载时需要**；不安装 Node 也能在播放器内登录、切号、播放和自动维护音源。Windows 使用控制台 / 下载还需在插件菜单开启「允许运行本机程序」。
-- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.8`。
+- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.9`。
 
 ## 界面
 
@@ -86,6 +86,15 @@
 - 相关接口（控制台本地 `47800`，受 Host / Origin / Referer / 跨站 / JSON Content-Type / 1 MB 请求体上限保护）：`GET /api/downloads`、`GET /api/download?id=...`、`POST /api/download`、`POST /api/download/cancel`、`POST /api/download/retry`、`POST /api/download/clear`、`GET /api/download-dir`、`POST /api/download-dir`。下载目录持久化在控制台设置 `downloadDir`，写入经过设置白名单校验。
 
 ## 更新记录
+
+### 1.0.9
+
+- 版本号调整为 `1.0.9`，汇总 PR #30–#39。
+- 安全加固：洛雪脚本探测/执行隔离沙箱与 fail-closed、统一官方取址回落矩阵、控制台本地接口 Host/Origin/JSON/1MB 上限校验、导入 URL 与日志脱敏安全。
+- 新增网易云 + QQ 官方取址下载（右键「下载歌曲」+ 控制台任务队列/进度/目录设置，仅官方 provider、强制登录、安全校验与 `.ypm-part` 原子写入）。
+- 网易云：云盘红心 400 回退喜欢歌单、评论「热门/最新」翻页 cursor 链修复、罗马音 `romalrc` 输出（待宿主支持渲染）、发现页最新专辑/精品歌单/歌手榜/分类组与首页货架增强。
+- 社区吸纳：嵌套 ID 命名空间与裸 QQ MID 路由修复、QQ 自建歌单 `sortWeight` 排序、QQ 音频探测并发/2.5s 超时/错误分层与有界流式校验；网易云登录态竞态、官方匹配版本/年份收敛、无长度 MP3 两帧探测修复。
+- 详见 [RELEASE.md](RELEASE.md) 与 Releases。
 
 ### 1.0.8
 
