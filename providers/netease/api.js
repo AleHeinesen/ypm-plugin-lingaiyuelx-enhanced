@@ -101,7 +101,9 @@ export async function account() {
   applyActiveNeteaseSession();
   if (!hasSession()) return null;
   const startEpoch = credGet('p:netease:sessionEpoch') || 0;
-  const startMusicU = credGet('p:netease:cookies')?.MUSIC_U || '';
+  const startCookies = credGet('p:netease:cookies') || {};
+  const startMusicU = startCookies.MUSIC_U || '';
+  const startCsrf = startCookies.__csrf || '';
   const startAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
   try {
     const user = await verify();
@@ -113,12 +115,14 @@ export async function account() {
   } catch (e) {
     // 网络错误保留会话，只有确实过期时才清掉。
     if (e.code !== "signIn") throw e;
-    // verify() 期间切号或完成了新登录（epoch/MUSIC_U/当前账号任一变化）时，
+    // verify() 期间切号或完成了新登录（epoch/MUSIC_U/__csrf/当前账号任一变化）时，
     // 迟到的 signIn 不能误杀新会话。
     const endEpoch = credGet('p:netease:sessionEpoch') || 0;
-    const endMusicU = credGet('p:netease:cookies')?.MUSIC_U || '';
+    const endCookies = credGet('p:netease:cookies') || {};
+    const endMusicU = endCookies.MUSIC_U || '';
+    const endCsrf = endCookies.__csrf || '';
     const endAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
-    if (endEpoch !== startEpoch || endMusicU !== startMusicU || String(endAccountId) !== String(startAccountId)) {
+    if (endEpoch !== startEpoch || endMusicU !== startMusicU || endCsrf !== startCsrf || String(endAccountId) !== String(startAccountId)) {
       return hasSession() ? credGet('p:netease:account') || null : null;
     }
     try {

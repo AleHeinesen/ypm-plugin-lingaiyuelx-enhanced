@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { credGet, credSet } from '../shared/credential-store.js';
 import * as accounts from '../shared/accounts.js';
-import { api, session } from '../providers/netease/client.js';
+import { api, session, verify } from '../providers/netease/client.js';
 import { account, signIn } from '../providers/netease/api.js';
 
 const storage = new Map();
@@ -150,6 +150,42 @@ test('api(): 正常同会话 Set-Cookie 合并写回，persist:false 不写回',
   assert.equal(current.MUSIC_U, 'token-a');
 });
 
+test('verify(): 写入前 session 的 MUSIC_U/__csrf 已变化时跳过写回，避免覆盖新会话', async () => {
+  for (const next of [
+    { MUSIC_U: 'old-token', __csrf: 'new-csrf' },
+    { MUSIC_U: 'new-token', __csrf: 'old-csrf' },
+  ]) {
+    reset();
+    seedSession({ MUSIC_U: 'old-token', __csrf: 'old-csrf' }, { id: '100', name: 'A' }, 1);
+    const gate = deferred();
+    handler = async () => gate.promise;
+    const pending = verify();
+    credSet('p:netease:cookies', next);
+    gate.resolve(jsonResponse({ code: 200, profile: { userId: 100, nickname: 'A', avatarUrl: '' } }, [
+      'MUSIC_U=stale; Path=/', '__csrf=stale-csrf; Path=/', 'NMTID=late; Path=/',
+    ]));
+    await pending;
+    const current = session();
+    assert.equal(current.MUSIC_U, next.MUSIC_U);
+    assert.equal(current.__csrf, next.__csrf);
+    assert.equal(current.NMTID, undefined);
+  }
+});
+
+test('verify(): 会话未变化时正常写回更新后的 cookies', async () => {
+  reset();
+  seedSession({ MUSIC_U: 'old-token', __csrf: 'old-csrf' }, { id: '100', name: 'A' }, 1);
+  handler = async () => jsonResponse({ code: 200, profile: { userId: 100, nickname: 'A', avatarUrl: '' } }, [
+    'MUSIC_U=new-token; Path=/', '__csrf=new-csrf; Path=/', 'NMTID=ok; Path=/',
+  ]);
+  const result = await verify();
+  assert.equal(result.id, '100');
+  const current = session();
+  assert.equal(current.MUSIC_U, 'new-token');
+  assert.equal(current.__csrf, 'new-csrf');
+  assert.equal(current.NMTID, 'ok');
+});
+
 // ---------- 项 1b：account() 期间切号/新登录不误杀新会话 ----------
 
 test('account(): verify 挂起期间切到 B 账号，迟到的 301 不清掉 B 账号会话', async () => {
@@ -198,6 +234,22 @@ test('account(): verify 挂起期间完成新登录（MUSIC_U/账号变化但 ep
   assert.equal(accounts.current('netease')?.id, '300');
   assert.equal(accounts.current('netease')?.invalid, undefined);
   assert.equal(result?.id, '300');
+});
+
+test('account(): verify 挂起期间仅 __csrf 变化也不误杀新会话', async () => {
+  reset();
+  seedSession({ MUSIC_U: 'token-a', __csrf: 'csrf-a' }, { id: '100', name: 'A' }, 1);
+  accounts.upsert('netease', { id: '100', name: 'A', credential: { cookies: { MUSIC_U: 'token-a', __csrf: 'csrf-a' }, account: { id: '100', name: 'A' } } });
+  const gate = deferred();
+  handler = async () => gate.promise;
+  const pending = account();
+  credSet('p:netease:cookies', { MUSIC_U: 'token-a', __csrf: 'csrf-b' });
+  gate.resolve(jsonResponse({ code: 301, msg: '需要登录' }));
+  const result = await pending;
+  assert.equal(credGet('p:netease:cookies')?.__csrf, 'csrf-b');
+  assert.equal(accounts.current('netease')?.id, '100');
+  assert.equal(accounts.current('netease')?.invalid, undefined);
+  assert.equal(result?.id, '100');
 });
 
 test('account(): 会话未变化且服务端 301 时仍标记失效并清理会话', async () => {

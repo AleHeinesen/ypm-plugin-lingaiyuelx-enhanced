@@ -260,6 +260,30 @@ function mp3Bitrate(version, layer, index) {
   return table[index] || 0;
 }
 
+function parseMp3Header(bytes, at) {
+  if (at < 0 || at + 4 > bytes.length) return null;
+  if (bytes[at] !== 0xff || (bytes[at + 1] & 0xe0) !== 0xe0) return null;
+  const version = (bytes[at + 1] >> 3) & 3;
+  const layer = (bytes[at + 1] >> 1) & 3;
+  const brIndex = (bytes[at + 2] >> 4) & 15;
+  const srIndex = (bytes[at + 2] >> 2) & 3;
+  const padding = (bytes[at + 2] >> 1) & 1;
+  if (version === 1 || layer === 0 || brIndex === 0 || brIndex === 15 || srIndex === 3) return null;
+  if ((bytes[at + 3] & 3) === 2) return null;
+  const rateTable = version === 3 ? [44100, 48000, 32000] : version === 2 ? [22050, 24000, 16000] : [11025, 12000, 8000];
+  const sampleRate = rateTable[srIndex] || 0;
+  const bitrate = mp3Bitrate(version, layer, brIndex) * 1000;
+  if (!sampleRate || !bitrate) return null;
+  const frameLength = layer === 3
+    ? Math.floor((12 * bitrate) / sampleRate + padding) * 4
+    : Math.floor(((version === 3 ? 144 : 72) * bitrate) / sampleRate) + padding;
+  if (!(frameLength > 0)) return null;
+  return {
+    version, layer, bitrate, sampleRate, frameLength,
+    channelMode: (bytes[at + 3] >> 6) & 3,
+  };
+}
+
 function parseMp3Info(bytes, totalBytes) {
   const empty = { seconds: 0, exact: false, bitrate: 0, sampleRate: 0, version: 0, layer: 0 };
   let offset = 0;
@@ -269,50 +293,43 @@ function parseMp3Info(bytes, totalBytes) {
     if (offset + 4 > bytes.length) return empty;
   }
   const limit = Math.min(bytes.length - 4, offset + 16384);
-  let frame = -1;
   for (let i = offset; i <= limit; i++) {
     if (bytes[i] !== 0xff || (bytes[i + 1] & 0xe0) !== 0xe0) continue;
-    const version = (bytes[i + 1] >> 3) & 3;
-    const layer = (bytes[i + 1] >> 1) & 3;
-    const br = (bytes[i + 2] >> 4) & 15;
-    const sr = (bytes[i + 2] >> 2) & 3;
-    if (version === 1 || layer === 0 || br === 0 || br === 15 || sr === 3) continue;
-    frame = i;
-    break;
-  }
-  if (frame < 0 || frame + 4 > bytes.length) return empty;
-  const version = (bytes[frame + 1] >> 3) & 3;
-  const layer = (bytes[frame + 1] >> 1) & 3;
-  const brIndex = (bytes[frame + 2] >> 4) & 15;
-  const srIndex = (bytes[frame + 2] >> 2) & 3;
-  const channelMode = (bytes[frame + 3] >> 6) & 3;
-  const rateTable = version === 3 ? [44100, 48000, 32000] : version === 2 ? [22050, 24000, 16000] : [11025, 12000, 8000];
-  const sampleRate = rateTable[srIndex] || 0;
-  const bitrate = mp3Bitrate(version, layer, brIndex) * 1000;
-  if (!sampleRate || !bitrate) return empty;
-  const base = { bitrate, sampleRate, version, layer };
-  const samplesPerFrame = layer === 3 ? 384 : (layer === 2 ? 1152 : (version === 3 ? 1152 : 576));
-  if (layer === 1) {
-    const side = version === 3 ? (channelMode === 3 ? 17 : 32) : (channelMode === 3 ? 9 : 17);
-    const x = frame + 4 + side;
-    if (x + 16 <= bytes.length) {
-      const tag = asciiAt(bytes, x, 4);
-      if (tag === 'Xing' || tag === 'Info') {
-        const flags = readU32(bytes, x + 4);
-        if (flags & 1) {
-          const frames = readU32(bytes, x + 8);
-          if (frames > 0 && frames < 2000000) {
-            return { ...base, seconds: frames * samplesPerFrame / sampleRate, exact: true };
+    const header = parseMp3Header(bytes, i);
+    if (!header) continue;
+    const { version, layer, bitrate, sampleRate, channelMode } = header;
+    const base = { bitrate, sampleRate, version, layer };
+    const samplesPerFrame = layer === 3 ? 384 : (layer === 2 ? 1152 : (version === 3 ? 1152 : 576));
+    let hasXing = false;
+    if (layer === 1) {
+      const side = version === 3 ? (channelMode === 3 ? 17 : 32) : (channelMode === 3 ? 9 : 17);
+      const x = i + 4 + side;
+      if (x + 16 <= bytes.length) {
+        const tag = asciiAt(bytes, x, 4);
+        if (tag === 'Xing' || tag === 'Info') {
+          hasXing = true;
+          const flags = readU32(bytes, x + 4);
+          if (flags & 1) {
+            const frames = readU32(bytes, x + 8);
+            if (frames > 0 && frames < 2000000) {
+              return { ...base, seconds: frames * samplesPerFrame / sampleRate, exact: true };
+            }
           }
         }
       }
     }
+    // 无 Xing/Info 头时至少校验连续两帧（版本/层/采样率一致），避免把随机字节里的单个同步头误判成 MP3。
+    if (!hasXing) {
+      const next = parseMp3Header(bytes, i + header.frameLength);
+      if (!next || next.version !== version || next.layer !== layer || next.sampleRate !== sampleRate) continue;
+    }
+    if (Number.isFinite(totalBytes) && totalBytes > offset + 128) {
+      const seconds = (totalBytes - offset - 128) * 8 / bitrate;
+      if (seconds > 0) return { ...base, seconds, exact: false };
+    }
+    return base;
   }
-  if (Number.isFinite(totalBytes) && totalBytes > offset + 128) {
-    const seconds = (totalBytes - offset - 128) * 8 / bitrate;
-    if (seconds > 0) return { ...base, seconds, exact: false };
-  }
-  return base;
+  return empty;
 }
 
 /** 校验响应体字节头是否与请求格式匹配；大 ID3 标签可能占满首段，此时按标签头版本判断。 */

@@ -115,6 +115,12 @@ test('rankOfficialCandidates: 年份差超过 1 年的再版候选被过滤', ()
   assert.deepEqual(ranked.map((x) => x.id), ['1']);
 });
 
+test('rankOfficialCandidates: 年份过滤若清空全部候选则保留过滤前候选（软收敛）', () => {
+  const tracks = [track(1, 'albumA', '2003-07-31')];
+  const ranked = rankOfficialCandidates({ ...detail, year: 2020 }, tracks);
+  assert.deepEqual(ranked.map((x) => x.id), ['1']);
+});
+
 test('rankOfficialCandidates: 跨专辑候选收敛到最高分候选所属专辑，不把两个专辑塞进结果', () => {
   const tracks = [
     track(1, 'albumA', '2003-07-31'),
@@ -125,6 +131,16 @@ test('rankOfficialCandidates: 跨专辑候选收敛到最高分候选所属专�
   assert.deepEqual(ranked.map((x) => x.id), ['1', '3']);
   assert.ok(ranked.length <= 3);
   assert.ok(ranked.every((x) => x.id !== '2'));
+});
+
+test('rankOfficialCandidates: 跨专辑收敛保留 albumId 未知的候选', () => {
+  const tracks = [
+    track(1, 'albumA', '2003-07-31'),
+    track(2, 'albumB', '2003-08-01'),
+    track(3, '', ''),
+  ];
+  const ranked = rankOfficialCandidates(detail, tracks);
+  assert.deepEqual(ranked.map((x) => x.id), ['1', '3']);
 });
 
 test('rankOfficialCandidates: 同专辑候选（单曲+精选同专辑）正常返回，不错误全拒', () => {
@@ -228,4 +244,33 @@ test('qq detail(): 返回官方匹配用的专辑/年份/曲序/别名/ISRC 元�
   assert.equal(d.isrc, 'CN-ABC-03-00001');
   assert.equal(d.durationMs, 269000);
   assert.equal(d.year, 2003);
+});
+
+test('qq detail(): publishDate/pubtime 为异常巨大时间戳时不抛错，仍返回基本字段', async () => {
+  for (const publishDate of [1e20, '999999999999999999999999']) {
+    reset();
+    handler = async () => jsonResponse({
+      code: 0,
+      req_0: {
+        code: 0,
+        data: {
+          track_info: {
+            id: 124,
+            mid: 'qq-mid-2',
+            name: '晴天',
+            singer: [{ name: '周杰伦', mid: 'singer-1' }],
+            album: { id: 'album-2', mid: 'album-mid-2', name: '叶惠美', publishDate },
+            interval: 269,
+          },
+        },
+      },
+    });
+    const d = await qqDetail('qq-mid-2');
+    assert.ok(d, `publishDate=${publishDate} 不应返回 null`);
+    assert.equal(d.title, '晴天');
+    assert.equal(d.artist, '周杰伦');
+    assert.equal(d.duration, 269);
+    assert.equal(d.album, '叶惠美');
+    assert.equal(d.year, 0);
+  }
 });

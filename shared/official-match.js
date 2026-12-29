@@ -358,17 +358,20 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
     }
   }
 
-  // 年份收敛：剔除已知年份且与目标相差超过 1 年的再版/重制候选。
+  // 年份软收敛：剔除已知年份且与目标相差超过 1 年的再版/重制候选；
+  // 若过滤后一个不剩，说明目标年份与候选元数据不可靠（如精选/再版），保留过滤前候选继续后续收敛。
   const targetYear = yearOf(detail?.year) || yearOf(detail?.album?.released);
   let filtered = ranked;
   if (targetYear) {
-    filtered = ranked.filter(({ id }) => {
+    const byYear = ranked.filter(({ id }) => {
       const year = candidateYear(trackById.get(id));
       return !year || Math.abs(year - targetYear) <= 1;
     });
+    if (byYear.length > 0) filtered = byYear;
   }
 
-  // 专辑收敛：跨专辑候选只保留最高分候选所属专辑，避免多个不同专辑版本混进尝试队列。
+  // 专辑收敛：跨专辑候选只保留最高分候选所属专辑，避免多个不同专辑版本混进尝试队列；
+  // 专辑未知（albumId 为空）的候选保留，不连带删除。
   if (filtered.length > 1) {
     const topAlbum = candidateAlbumId(trackById.get(filtered[0].id));
     if (topAlbum) {
@@ -377,7 +380,10 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
         return albumId && albumId !== topAlbum;
       });
       if (hasOtherAlbum) {
-        filtered = filtered.filter(({ id }) => candidateAlbumId(trackById.get(id)) === topAlbum);
+        filtered = filtered.filter(({ id }) => {
+          const albumId = candidateAlbumId(trackById.get(id));
+          return !albumId || albumId === topAlbum;
+        });
       }
     }
   }

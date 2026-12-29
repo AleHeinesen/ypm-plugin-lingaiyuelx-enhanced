@@ -2023,7 +2023,7 @@ async function songDetail(id, options = {}) {
   const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id }, { timeoutMs: remainingMs(options.deadline) });
   const song = j.track_info;
   if (!song) fail('unavailable', '歌曲暂不可用');
-  model.track(song);
+  try { model.track(song); } catch (_) { /* 异常元数据不阻断详情返回 */ }
   return song;
 }
 
@@ -2133,6 +2133,7 @@ function yearFromText(value) {
   if (value == null || value === '') return 0;
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     const ms = value > 1e11 ? value : value * 1000;
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return 0;
     const year = new Date(ms).getUTCFullYear();
     return year >= 1900 && year <= 2100 ? year : 0;
   }
@@ -2153,7 +2154,17 @@ export async function detail(value, options = {}) {
       name: song.albumname || song.albumName || song.album_name,
       publishDate: song.publishDate || song.pubtime,
     };
-    const album = model.album(rawAlbum);
+    const album = (() => {
+      try {
+        return model.album(rawAlbum) || {};
+      } catch (_) {
+        return {
+          id: String(rawAlbum.mid || rawAlbum.albumMid || rawAlbum.albumMId || rawAlbum.album_mid || rawAlbum.albummid || rawAlbum.albumID || rawAlbum.id || rawAlbum.albumId || ''),
+          name: model.clean(rawAlbum.albumName || rawAlbum.album_name || rawAlbum.name || rawAlbum.title) || '',
+          released: '',
+        };
+      }
+    })();
     const rawAliases = song.subtitle ?? song.sub_title ?? song.alias ?? song.alia ?? [];
     const aliases = (Array.isArray(rawAliases) ? rawAliases : [rawAliases]).map((x) => model.clean(x)).filter(Boolean);
     const interval = Number(song.interval || 0);
