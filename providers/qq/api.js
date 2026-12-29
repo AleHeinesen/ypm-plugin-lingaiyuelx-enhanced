@@ -2023,7 +2023,7 @@ async function songDetail(id, options = {}) {
   const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id }, { timeoutMs: remainingMs(options.deadline) });
   const song = j.track_info;
   if (!song) fail('unavailable', '歌曲暂不可用');
-  model.track(song);
+  try { model.track(song); } catch (_) { /* 异常元数据不阻断详情返回 */ }
   return song;
 }
 
@@ -2128,15 +2128,59 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
   fail('unavailable', credential.musickey ? '此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲' : '此歌曲需要登录或相应会员权限，请先扫码登录QQ音乐');
 }
 
-/** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
+/** 从 '2020-05-01' / '2020' / 时间戳等提取 4 位年份整数，无效返回 0。 */
+function yearFromText(value) {
+  if (value == null || value === '') return 0;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    const ms = value > 1e11 ? value : value * 1000;
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return 0;
+    const year = new Date(ms).getUTCFullYear();
+    return year >= 1900 && year <= 2100 ? year : 0;
+  }
+  const match = /(?:^|\D)((?:19|20|21)\d{2})(?:\D|$)/.exec(String(value));
+  if (!match) return 0;
+  const year = Number(match[1]);
+  return year >= 1900 && year <= 2100 ? year : 0;
+}
+
+/** 回落取址需要歌名、歌手和时长；额外返回官方匹配用的版本/年份/专辑元数据，失败返回 null */
 export async function detail(value, options = {}) {
   try {
     const song = await songDetail(value, options);
     const names = model.list(song.singer).map((x) => x.name).filter(Boolean);
+    const rawAlbum = song.album || song.albums || {
+      id: song.albumid || song.album_id,
+      mid: song.albummid || song.albumMid || song.album_mid,
+      name: song.albumname || song.albumName || song.album_name,
+      publishDate: song.publishDate || song.pubtime,
+    };
+    const album = (() => {
+      try {
+        return model.album(rawAlbum) || {};
+      } catch (_) {
+        return {
+          id: String(rawAlbum.mid || rawAlbum.albumMid || rawAlbum.albumMId || rawAlbum.album_mid || rawAlbum.albummid || rawAlbum.albumID || rawAlbum.id || rawAlbum.albumId || ''),
+          name: model.clean(rawAlbum.albumName || rawAlbum.album_name || rawAlbum.name || rawAlbum.title) || '',
+          released: '',
+        };
+      }
+    })();
+    const rawAliases = song.subtitle ?? song.sub_title ?? song.alias ?? song.alia ?? [];
+    const aliases = (Array.isArray(rawAliases) ? rawAliases : [rawAliases]).map((x) => model.clean(x)).filter(Boolean);
+    const interval = Number(song.interval || 0);
     return {
       title: model.clean(song.name || song.title),
       artist: names.join(' / '),
       duration: Math.round((song.interval || 0)),
+      artists: names,
+      album: album.name || '',
+      albumId: album.id || '',
+      trackNo: song.index_album ?? song.indexAlbum ?? song.track_no ?? 0,
+      disc: song.disc ?? song.disc_no ?? 0,
+      aliases,
+      isrc: song.isrc ? String(song.isrc) : '',
+      durationMs: Number.isFinite(interval) && interval > 0 ? Math.round(interval) * 1000 : 0,
+      year: yearFromText(album.released || rawAlbum.publishDate || rawAlbum.pubtime || song.publishDate || song.pubtime),
     };
   } catch (e) {
     if (e?.code === 'signIn') markQQSignInInvalid(e);

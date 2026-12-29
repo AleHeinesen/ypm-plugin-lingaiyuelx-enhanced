@@ -79,14 +79,20 @@ function dateString(value) {
   if (value == null || value === "") return undefined;
   if (typeof value === "number" && Number.isFinite(value) && value > 0) {
     const ms = value > 1e11 ? value : value * 1000;
-    return new Date(ms).toISOString().slice(0, 10);
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return undefined;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return undefined;
+    return date.toISOString().slice(0, 10);
   }
   const text = String(value).trim();
   if (!text) return undefined;
   const numeric = Number(text);
   if (/^\d+$/.test(text) && numeric > 0) {
     const ms = numeric > 1e11 ? numeric : numeric * 1000;
-    return new Date(ms).toISOString().slice(0, 10);
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return undefined;
+    const date = new Date(ms);
+    if (Number.isNaN(date.getTime())) return undefined;
+    return date.toISOString().slice(0, 10);
   }
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
   if (match) return `${match[1]}-${match[2]}-${match[3]}`;

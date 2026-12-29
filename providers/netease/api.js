@@ -100,6 +100,11 @@ const moveQueues = new Map();
 export async function account() {
   applyActiveNeteaseSession();
   if (!hasSession()) return null;
+  const startEpoch = credGet('p:netease:sessionEpoch') || 0;
+  const startCookies = credGet('p:netease:cookies') || {};
+  const startMusicU = startCookies.MUSIC_U || '';
+  const startCsrf = startCookies.__csrf || '';
+  const startAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
   try {
     const user = await verify();
     try {
@@ -110,6 +115,16 @@ export async function account() {
   } catch (e) {
     // 网络错误保留会话，只有确实过期时才清掉。
     if (e.code !== "signIn") throw e;
+    // verify() 期间切号或完成了新登录（epoch/MUSIC_U/__csrf/当前账号任一变化）时，
+    // 迟到的 signIn 不能误杀新会话。
+    const endEpoch = credGet('p:netease:sessionEpoch') || 0;
+    const endCookies = credGet('p:netease:cookies') || {};
+    const endMusicU = endCookies.MUSIC_U || '';
+    const endCsrf = endCookies.__csrf || '';
+    const endAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
+    if (endEpoch !== startEpoch || endMusicU !== startMusicU || endCsrf !== startCsrf || String(endAccountId) !== String(startAccountId)) {
+      return hasSession() ? credGet('p:netease:account') || null : null;
+    }
     try {
       const cur = accounts.current('netease');
       if (cur) accounts.upsert('netease', { ...cur, invalid: true, invalidAt: Date.now() }, { keepActive: true });
@@ -154,8 +169,9 @@ export async function signIn() {
     while (Date.now() < deadline) {
       current();
       getHost().signInPrompt({ text: t("正在获取新的登录二维码…") });
-      const keyResult = await request("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false });
-      const key = keyResult.unikey;
+      const keyResult = await request("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false, withCookies: true });
+      const key = keyResult.result?.unikey;
+      let qrCookies = keyResult.cookies || {};
       if (!key) fail("failed", "网易云未返回登录二维码，请稍后重试");
       const qr = `https://music.163.com/login?codekey=${encodeURIComponent(key)}`;
       const created = Date.now();
@@ -167,8 +183,9 @@ export async function signIn() {
         current();
         if (Date.now() - created >= 120000) break;
         const { result, cookies } = await request("/api/login/qrcode/client/login", { key, type: 3 }, {
-          cookies: {}, raw: true, persist: false, withCookies: true,
+          cookies: qrCookies, raw: true, persist: false, withCookies: true,
         }, qr);
+        qrCookies = cookies;
         switch (Number(result.code)) {
           case 800:
             getHost().signInPrompt({ text: t("二维码已过期，正在刷新…") });
@@ -181,7 +198,7 @@ export async function signIn() {
             getHost().signInPrompt({ qr, text: t("已扫码，请在手机上确认登录") });
             break;
           case 803: {
-            const result = await verify(cookies, current);
+            const result = await verify(qrCookies, current);
             current();
             succeeded = true;
             try {
@@ -190,7 +207,7 @@ export async function signIn() {
                 id: String(result.id),
                 name: result.name,
                 imageUrl: result.imageUrl || '',
-                credential: { cookies: credGet('p:netease:cookies') || cookies, account: result },
+                credential: { cookies: credGet('p:netease:cookies') || qrCookies, account: result },
               }, { keepActive: true });
               if (!hadActive) accounts.setActive('netease', String(result.id));
             } catch (_) { /* 入表失败不影响本次登录会话 */ }
@@ -1808,17 +1825,42 @@ export async function similar({ id: value } = {}) {
   return (r.songs || []).map((x) => model.track(x)).filter(Boolean);
 }
 
-/** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
+/** 与模型 date() 一致按 UTC 取 4 位发行年份，无效值返回 0。 */
+function yearFromTime(value) {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return 0;
+  const year = d.getUTCFullYear();
+  return year >= 1900 && year <= 2100 ? year : 0;
+}
+
+/** 回落取址需要歌名、歌手和时长；额外返回官方匹配用的版本/年份/专辑元数据，失败返回 null */
 export async function detail(value, options = {}) {
   try {
     const songId = id(value);
     const j = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: remainingMs(options?.deadline) });
     const song = j.songs?.[0];
     if (!song) return null;
+    const rawArtists = song.ar || song.artists || [];
+    const artists = rawArtists.map((x) => x?.name).filter(Boolean);
+    const rawAlbum = song.al || song.album || {};
+    const albumId = rawAlbum.id != null ? String(rawAlbum.id) : "";
+    const publishTime = rawAlbum.publishTime ?? song.publishTime ?? 0;
+    const aliases = Array.isArray(song.alia) ? song.alia.filter(Boolean) : [];
     return {
       title: song.name || "",
-      artist: (song.ar || []).map((x) => x.name).filter(Boolean).join(" / "),
+      artist: artists.join(" / "),
       duration: Math.round((song.dt || 0) / 1000),
+      artists,
+      album: rawAlbum.name || "",
+      albumId,
+      trackNo: song.no ?? 0,
+      disc: song.cd ?? 0,
+      aliases,
+      isrc: song.isrc ? String(song.isrc) : "",
+      durationMs: Number(song.dt) || 0,
+      year: yearFromTime(publishTime),
     };
   } catch (_) {
     return null;
