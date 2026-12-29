@@ -312,7 +312,21 @@ function parseMp3Info(bytes, totalBytes) {
     const seconds = (totalBytes - offset - 128) * 8 / bitrate;
     if (seconds > 0) return { ...base, seconds, exact: false };
   }
-  return empty;
+  return base;
+}
+
+/** 校验响应体字节头是否与请求格式匹配；大 ID3 标签可能占满首段，此时按标签头版本判断。 */
+export function matchesAudioHeader(bytes, ext) {
+  if (!bytes || bytes.length < 4) return false;
+  const tag = id3Info(bytes);
+  const offset = tag?.end || 0;
+  if (tag && offset + 4 > bytes.length) {
+    return ext === '.mp3' && bytes[3] >= 2 && bytes[3] <= 4;
+  }
+  if (ext === '.flac') {
+    return asciiAt(bytes, offset, 4) === 'fLaC' && Boolean(parseFlacStreamInfo(bytes, offset)?.sampleRate > 0);
+  }
+  return ext === '.mp3' && asciiAt(bytes, offset, 4) !== 'fLaC' && parseMp3Info(bytes).layer === 1;
 }
 
 function parseMp3Duration(bytes, totalBytes) {

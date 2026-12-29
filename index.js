@@ -345,25 +345,62 @@ function scheduleProviderPoll() {
 }
 scheduleProviderPoll();
 
+/** 根据 decode 结果推断音源：显式 provider 优先，裸 QQ MID 推断为 qq，其余返回空串。 */
+function inferProvider(providerOrParsed, maybeId) {
+  const parsed = providerOrParsed && typeof providerOrParsed === 'object'
+    ? providerOrParsed
+    : { provider: providerOrParsed, id: maybeId };
+  const provider = String(parsed.provider || '');
+  if (provider) return provider;
+  const id = String(parsed.id ?? '');
+  // 裸 QQ MID 是 14 位字母数字且至少含一个字母；纯数字是网易云 id，不能误判。
+  return /^[0-9A-Za-z]{14}$/.test(id) && /[A-Za-z]/.test(id) ? 'qq' : '';
+}
+
 function target(value) {
   const { provider, id } = decode(value);
   // 裸 id 优先归当前账号所属音源，而不是写死网易云：
   // 宿主的页面缓存里可能存着切换前的 id，跟着账号走才不会张冠李戴。
-  const name = provider || activeAccountProvider() || PRIMARY;
+  const name = inferProvider(provider, id) || activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api) throw Object.assign(new Error(t('未知音源')), { code: 'unsupported' });
   return { provider: name, api, id };
 }
 
-/** 把 provider 返回的实体里的 id 全部加上命名空间 */
-const tagTrack = (provider, track) => track && { ...track, id: encode(provider, track.id) };
-const tagAlbum = (provider, album) => album && { ...album, id: encode(provider, album.id) };
-const tagArtist = (provider, artist) => artist && { ...artist, id: encode(provider, artist.id) };
+/** 给实体 id 加 provider 前缀；空值原样保留，已有任一平台前缀不二次编码 */
+function tagEntityId(provider, raw) {
+  if (raw == null) return raw;
+  const text = String(raw).trim();
+  if (!text) return raw;
+  if (PROVIDERS.some((name) => text.startsWith(name + ':'))) return text;
+  return encode(provider, text);
+}
+
+/** 把 provider 返回的实体里的 id（含嵌套 album/artist）全部加上命名空间 */
+const tagArtist = (provider, artist) => artist && typeof artist === 'object'
+  ? { ...artist, id: tagEntityId(provider, artist.id) }
+  : artist;
+const tagAlbum = (provider, album) => {
+  if (!album || typeof album !== 'object') return album;
+  const next = { ...album, id: tagEntityId(provider, album.id) };
+  if (Object.prototype.hasOwnProperty.call(album, 'artistId')) next.artistId = tagEntityId(provider, album.artistId);
+  if (Array.isArray(album.artists)) next.artists = album.artists.map((item) => tagArtist(provider, item));
+  return next;
+};
+const tagTrack = (provider, track) => {
+  if (!track || typeof track !== 'object') return track;
+  const next = { ...track, id: tagEntityId(provider, track.id) };
+  if (track.album && typeof track.album === 'object') next.album = tagAlbum(provider, track.album);
+  if (Array.isArray(track.artists)) next.artists = track.artists.map((item) => tagArtist(provider, item));
+  return next;
+};
 const tagPlaylist = (provider, playlist) => playlist && {
   ...playlist,
-  id: encode(provider, playlist.id),
+  id: tagEntityId(provider, playlist.id),
   tracks: Array.isArray(playlist.tracks) ? playlist.tracks.map((x) => tagTrack(provider, x)) : playlist.tracks,
 };
+// 导出给回归测试直接校验命名空间与路由；宿主侧仍通过上面的公开入口使用。
+export { target, tagTrack, tagAlbum, tagArtist, inferProvider };
 
 function withSearchPlatform(provider, entity) {
   if (!entity || typeof entity !== 'object') return entity;
@@ -806,7 +843,8 @@ export async function deletePlaylist({ id: value } = {}) {
 function rawPlaylistTrackIds(provider, trackIds) {
   return (Array.isArray(trackIds) ? trackIds : []).map((value) => {
     const parsed = decode(value);
-    if (parsed.provider && parsed.provider !== provider) throw unsupportedOperation();
+    const parsedProvider = inferProvider(parsed.provider, parsed.id);
+    if (parsedProvider && parsedProvider !== provider) throw unsupportedOperation();
     return parsed.id;
   });
 }
@@ -880,7 +918,7 @@ export async function isLiked({ ids = [] }) {
   const groups = new Map();
   for (const value of ids) {
     const { provider, id } = decode(value);
-    const name = provider || activeAccountProvider() || PRIMARY;
+    const name = inferProvider(provider, id) || activeAccountProvider() || PRIMARY;
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push(id);
   }
@@ -1388,8 +1426,9 @@ const recentStreamResults = new Map();
 const RECENT_STREAM_TTL_MS = 5 * 60 * 1000;
 const RECENT_STREAM_LIMIT = 32;
 
-function streamCacheKey(value, quality) {
-  const providerHint = decode(value).provider;
+export function streamCacheKey(value, quality) {
+  const parsed = decode(value);
+  const providerHint = inferProvider(parsed.provider, parsed.id);
   const qualityKey = readQuality(providerHint, quality) || normalizeQualityMode(quality) ||
     normalizeCoreQuality(quality) || String(quality ?? '');
   return String(value ?? '') + '|' + qualityKey;
@@ -1473,6 +1512,8 @@ export function shouldFallbackToLuoxue(err, options = {}) {
   const sourceAvailable = Object.prototype.hasOwnProperty.call(options, 'hasSource') ? Boolean(options.hasSource) : hasUsableLuoxueSource();
   if (!sourceAvailable) return false;
   if (!err) return false;
+  // QQ 音频探测失败只有超时允许回落，格式/地址/网络/HTTP 异常保留原错误语义。
+  if (err.qqProbeFailure && !err.qqProbeTimeout) return false;
   const rawCode = err && err.code != null ? String(err.code).trim() : '';
   const normalizedCode = rawCode.toLowerCase();
   const message = String((err && err.message) || err || '');
@@ -1493,8 +1534,9 @@ export function shouldFallbackToLuoxue(err, options = {}) {
   return false;
 }
 
-function streamRetryableError(err, id) {
+export function streamRetryableError(err, id) {
   if (String(id || '').startsWith('podcast-program:')) return false;
+  if (err && err.retryable === false) return false;
   const code = String((err && err.code) || '');
   if (code === 'signIn' || code === 'unsupported') return false;
   if (code === 'unavailable' || code === 'failed' || code === 'timeout' || code === 'network') return true;
@@ -1701,9 +1743,10 @@ export function playback({ track, playing, position } = {}) {
   handleTrackStart(track.id);
 }
 
-function eventTarget(track) {
+export function eventTarget(track) {
   if (!track || track.id == null) return null;
-  const { provider, id } = decode(track.id);
+  const { provider: decodedProvider, id } = decode(track.id);
+  const provider = inferProvider(decodedProvider, id);
   if (!provider) return null;
   const api = registry[provider];
   return api ? { provider, api, id } : null;
@@ -1810,9 +1853,9 @@ export function removeAccount({ provider, id }) {
   return api.removeAccount(id);
 }
 
-function downloadRequestTarget(value) {
+export function downloadRequestTarget(value) {
   const { provider: decodedProvider, id } = decode(value);
-  const provider = decodedProvider || PRIMARY;
+  const provider = inferProvider(decodedProvider, id) || PRIMARY;
   if (!PROVIDERS.includes(provider)) return null;
   if (provider === 'netease' ? !/^\d{1,32}$/.test(id) : !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
   return { provider, id };
@@ -1826,7 +1869,8 @@ function rawPlaylistRef(playlist) {
 }
 
 export function trackMenu({ track, playlist } = {}) {
-  const { provider, id } = decode(track?.id);
+  const { provider: decodedProvider, id } = decode(track?.id);
+  const provider = inferProvider(decodedProvider, id);
   const api = registry[provider || PRIMARY];
   const rawTrack = track ? { ...track, id, ...(provider ? { source: provider } : {}) } : track;
   const result = api?.trackMenu ? api.trackMenu({ track: rawTrack, playlist: rawPlaylistRef(playlist) }) : [];
@@ -1962,9 +2006,10 @@ export async function menuAction(args) {
     }
   }
   const parsed = decode(args?.track?.id);
+  const providerHint = inferProvider(parsed.provider, parsed.id);
   const { provider, api, id } = target(args?.track?.id);
   if (typeof api.menuAction !== "function") return {};
-  const track = args?.track ? { ...args.track, id, ...(parsed.provider ? { source: provider } : {}) } : args?.track;
+  const track = args?.track ? { ...args.track, id, ...(providerHint ? { source: provider } : {}) } : args?.track;
   const result = await api.menuAction({ ...args, track, playlist: rawPlaylistRef(args?.playlist) });
   if (result?.open?.id && provider && !String(result.open.id).startsWith(provider + ":")) {
     return { ...result, open: { ...result.open, id: encode(provider, result.open.id) } };

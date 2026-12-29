@@ -23,6 +23,8 @@
   "QQ音乐请求失败（{code}）：{message}": "Error de solicitud de QQ Music ({code}): {message}",
   "QQ音乐返回了无法识别的响应，请稍后重试": "QQ Music devolvió una respuesta no reconocida. Inténtalo más tarde",
   "QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试": "QQ Music devolvió una dirección de audio no compatible. Actualiza el complemento o inténtalo más tarde",
+  "QQ音乐音频验证超时，请稍后重试": "La verificación de audio de QQ Music agotó el tiempo de espera. Inténtalo más tarde",
+  "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music devolvió un formato de audio no válido. Inténtalo más tarde",
   "上一页": "Página anterior",
   "下一页": "Página siguiente",
   "不支持的操作": "Acción no admitida",
