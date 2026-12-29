@@ -436,7 +436,7 @@ export function inspectAudio(bytes, totalBytes = NaN) {
     info.codec = 'ogg';
   } else {
     const mp3 = parseMp3Info(bytes, totalBytes);
-    if (mp3.seconds > 0 && mp3.bitrate > 0) {
+    if (mp3.sampleRate > 0 && mp3.bitrate > 0) {
       info.container = 'mp3';
       info.codec = 'mp3';
       info.sampleRate = mp3.sampleRate;
