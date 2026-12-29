@@ -100,6 +100,9 @@ const moveQueues = new Map();
 export async function account() {
   applyActiveNeteaseSession();
   if (!hasSession()) return null;
+  const startEpoch = credGet('p:netease:sessionEpoch') || 0;
+  const startMusicU = credGet('p:netease:cookies')?.MUSIC_U || '';
+  const startAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
   try {
     const user = await verify();
     try {
@@ -110,6 +113,14 @@ export async function account() {
   } catch (e) {
     // 网络错误保留会话，只有确实过期时才清掉。
     if (e.code !== "signIn") throw e;
+    // verify() 期间切号或完成了新登录（epoch/MUSIC_U/当前账号任一变化）时，
+    // 迟到的 signIn 不能误杀新会话。
+    const endEpoch = credGet('p:netease:sessionEpoch') || 0;
+    const endMusicU = credGet('p:netease:cookies')?.MUSIC_U || '';
+    const endAccountId = accounts.current('netease')?.id || credGet('p:netease:account')?.id || '';
+    if (endEpoch !== startEpoch || endMusicU !== startMusicU || String(endAccountId) !== String(startAccountId)) {
+      return hasSession() ? credGet('p:netease:account') || null : null;
+    }
     try {
       const cur = accounts.current('netease');
       if (cur) accounts.upsert('netease', { ...cur, invalid: true, invalidAt: Date.now() }, { keepActive: true });
@@ -154,8 +165,9 @@ export async function signIn() {
     while (Date.now() < deadline) {
       current();
       getHost().signInPrompt({ text: t("正在获取新的登录二维码…") });
-      const keyResult = await request("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false });
-      const key = keyResult.unikey;
+      const keyResult = await request("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false, withCookies: true });
+      const key = keyResult.result?.unikey;
+      let qrCookies = keyResult.cookies || {};
       if (!key) fail("failed", "网易云未返回登录二维码，请稍后重试");
       const qr = `https://music.163.com/login?codekey=${encodeURIComponent(key)}`;
       const created = Date.now();
@@ -167,8 +179,9 @@ export async function signIn() {
         current();
         if (Date.now() - created >= 120000) break;
         const { result, cookies } = await request("/api/login/qrcode/client/login", { key, type: 3 }, {
-          cookies: {}, raw: true, persist: false, withCookies: true,
+          cookies: qrCookies, raw: true, persist: false, withCookies: true,
         }, qr);
+        qrCookies = cookies;
         switch (Number(result.code)) {
           case 800:
             getHost().signInPrompt({ text: t("二维码已过期，正在刷新…") });
@@ -181,7 +194,7 @@ export async function signIn() {
             getHost().signInPrompt({ qr, text: t("已扫码，请在手机上确认登录") });
             break;
           case 803: {
-            const result = await verify(cookies, current);
+            const result = await verify(qrCookies, current);
             current();
             succeeded = true;
             try {
@@ -190,7 +203,7 @@ export async function signIn() {
                 id: String(result.id),
                 name: result.name,
                 imageUrl: result.imageUrl || '',
-                credential: { cookies: credGet('p:netease:cookies') || cookies, account: result },
+                credential: { cookies: credGet('p:netease:cookies') || qrCookies, account: result },
               }, { keepActive: true });
               if (!hadActive) accounts.setActive('netease', String(result.id));
             } catch (_) { /* 入表失败不影响本次登录会话 */ }

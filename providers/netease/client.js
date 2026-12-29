@@ -80,7 +80,7 @@ export function requireAccount() {
 
 export async function api(path, data = {}, options = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
-  const jar = options.cookies ?? session();
+  const jar = { ...(options.cookies ?? session()) };
   const epoch = credGet('p:netease:sessionEpoch') || 0;
   let deviceId = store.get("deviceId");
   if (!deviceId) {
@@ -126,16 +126,20 @@ export async function api(path, data = {}, options = {}) {
     if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请先在网易云官方客户端完成验证，再稍后扫码重试");
     fail("failed", t("网易云请求失败（{code}）：{message}", { code, message: String(result.message || result.msg || t("请稍后重试")).slice(0, 180) }), false, code);
   }
-  const cookies = { ...jar };
+  const updates = {};
   for (const line of response.headers.getSetCookie()) {
     const pair = line.split(";", 1)[0];
-    Object.assign(cookies, pairs(pair));
+    Object.assign(updates, pairs(pair));
   }
-  // 退出登录后，旧的在途请求不能把已清除的会话写回来。
-  if (options.persist !== false && (credGet('p:netease:sessionEpoch') || 0) === epoch) {
+  const cookies = { ...jar, ...updates };
+  // 退出登录/切号后，旧的在途请求不能把已清除或已切换的会话写回来；
+  // 同账号 verify 更新了 MUSIC_U/__csrf 但 epoch 不变时，迟到的旧请求也不能覆盖新会话。
+  if (options.persist !== false && Object.keys(updates).length > 0 &&
+      (credGet('p:netease:sessionEpoch') || 0) === epoch) {
     const current = session();
-    for (const line of response.headers.getSetCookie()) Object.assign(current, pairs(line.split(";", 1)[0]));
-    credSet('p:netease:cookies', current);
+    if (current.MUSIC_U === jar.MUSIC_U && current.__csrf === jar.__csrf) {
+      credSet('p:netease:cookies', { ...current, ...updates });
+    }
   }
   return options.withCookies ? { result, cookies } : result;
 }
