@@ -111,7 +111,14 @@ globalThis.fetch = async (url, options = {}) => {
   return {
     ok: probe.status >= 200 && probe.status < 300,
     status: probe.status,
-    headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? 'audio/mpeg' : '') },
+    headers: {
+      get: (name) => {
+        const key = String(name).toLowerCase();
+        if (key === 'content-type') return 'audio/mpeg';
+        if (key === 'content-length') return String(probe.bytes.length);
+        return '';
+      },
+    },
     arrayBuffer: async () => probe.bytes,
   };
 };

@@ -2080,8 +2080,8 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
     }
     const expected = Number(song.interval) || 0;
     const validate = mappedPath ? ({ info }) => {
-      if (!info || !(info.sampleRate > 0) || !(info.duration > 0)) return '无法识别的音频';
-      if (expected > 10 && Math.abs(info.duration - expected) > Math.max(3, expected * 0.03)) {
+      if (!info || info.container !== 'flac' || !(info.sampleRate > 0)) return '无法识别的音频';
+      if (expected > 10 && (!(info.duration > 0) || Math.abs(info.duration - expected) > Math.max(3, expected * 0.03))) {
         console.warn('[qq] 跳过时长不符的 ' + format.level + ' 音频：' + Number(info.duration || 0).toFixed(1) + 's / 期望 ' + expected + 's');
         return 'duration';
       }

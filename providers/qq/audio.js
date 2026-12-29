@@ -90,7 +90,8 @@ async function readProbeBytes(response, status) {
     return out;
   }
   const length = probeContentLength(response);
-  if (status !== 206 && Number.isFinite(length) && length > MAX_UNSTREAMED_BYTES) {
+  // 无流兼容路径也必须有可信长度上限；缺失长度时不得无上限读入整首。
+  if (!Number.isFinite(length) || length < 0 || length > MAX_UNSTREAMED_BYTES) {
     await cancelResponseBody(response);
     return null;
   }
@@ -158,7 +159,7 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
     let info = null;
     if (format.ext === '.flac') {
       const audio = inspectAudio(bytes);
-      if (audio.container !== 'flac' || !(audio.sampleRate > 0) || !(audio.audioSeconds > 0)) {
+      if (audio.container !== 'flac' || !(audio.sampleRate > 0)) {
         return { kind: 'content', status, reason: 'flac' };
       }
       info = {

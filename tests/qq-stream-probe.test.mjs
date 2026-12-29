@@ -67,7 +67,14 @@ function cdnResponse({ status = 206, contentType = 'audio/mpeg', bytes = MP3_BYT
     ok: status >= 200 && status < 300,
     status,
     url,
-    headers: { get: (name) => (String(name).toLowerCase() === 'content-type' ? contentType : '') },
+    headers: {
+      get: (name) => {
+        const key = String(name).toLowerCase();
+        if (key === 'content-type') return contentType;
+        if (key === 'content-length') return String(bytes.length);
+        return '';
+      },
+    },
     arrayBuffer: async () => bytes,
   };
 }
@@ -102,11 +109,13 @@ globalThis.fetch = async (url, options = {}) => {
 };
 
 const qq = await import('../providers/qq/api.js');
+const { songCache } = await import('../providers/qq/models.js');
 const { shouldFallbackToLuoxue } = await import('../index.js');
 
 function reset() {
   storage.clear();
   files.clear();
+  songCache.clear();
   cdnRequests = [];
   qqCalls = [];
   song = { id: 1001, mid: SONG_MID, name: '测试歌曲', interval: 200, type: 0, singer: [{ name: '测试歌手' }], album: { name: '测试专辑' }, file: { media_mid: SONG_MID } };
@@ -578,7 +587,7 @@ async function runProbe(response) {
   }
 }
 
-test('P2-1 大 ID3 只放行 MP3；FLAC 必须真实 fLaC/STREAMINFO 且时长有效', async () => {
+test('P2-1 大 ID3 只放行 MP3；合法无总样本 FLAC 放行，超时长/大 ID3 拒绝', async () => {
   const bigId3 = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0, 0, 0x7f, 0x7f, 0x7f, 0x7f]);
   assert.equal(matchesAudioHeader(bigId3, '.mp3'), true);
   assert.equal(matchesAudioHeader(bigId3, '.flac'), false);
@@ -602,7 +611,7 @@ test('P2-1 大 ID3 只放行 MP3；FLAC 必须真实 fLaC/STREAMINFO 且时长�
     return true;
   });
 
-  // 短曲（expected <= 10s）且缺少时长字段：不能绕过
+  // 短曲（expected <= 10s）且 totalSamples=0（未知时长）：合法 FLAC 应放行
   reset();
   song.interval = 5;
   vkeyHandler = (param, filename) => ({
@@ -610,6 +619,33 @@ test('P2-1 大 ID3 只放行 MP3；FLAC 必须真实 fLaC/STREAMINFO 且时长�
     midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
   });
   cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: flacNoDuration });
+  const shortResult = await qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 });
+  assert.equal(shortResult.level, 'master');
+  assert.equal(shortResult.type, 'flac');
+
+  // expected > 10s 且 totalSamples=0：无法确认时长，拒绝
+  reset();
+  song.interval = 200;
+  vkeyHandler = (param, filename) => ({
+    sip: ['https://aqqmusic.tc.qq.com/'],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
+  });
+  cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: flacNoDuration });
+  await assert.rejects(qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 }), (err) => {
+    assert.equal(err.code, 'failed');
+    assert.equal(err.retryable, false);
+    assert.match(err.message, /音频格式异常/);
+    return true;
+  });
+
+  // expected > 10s 且时长明显不符：拒绝
+  reset();
+  song.interval = 200;
+  vkeyHandler = (param, filename) => ({
+    sip: ['https://aqqmusic.tc.qq.com/'],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
+  });
+  cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: makeFlacBytes(44100, 16, 100) });
   await assert.rejects(qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 }), (err) => {
     assert.equal(err.code, 'failed');
     assert.equal(err.retryable, false);
@@ -653,6 +689,25 @@ test('P2-2 200 忽略 Range 只读前 2048 字节并 cancel；无流大响应拒
   assert.equal(url, null);
   assert.ok(failures.has('content'));
   assert.equal(state.arrayBuffer, 0, '无流 200 大响应不得退化为无上限 arrayBuffer');
+
+  // 无流 206 大响应：同样拒绝，不得因 206 跳过长度上限
+  for (const [status, contentLength] of [[206, String(50 * 1024 * 1024)], [200, '']]) {
+    const state2 = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const fixture = probeFixture({ status, contentLength, bytes: MP3_BYTES, state: state2 });
+    const result = await runProbe(fixture.response);
+    assert.equal(result.url, null);
+    assert.ok(result.failures.has('content'));
+    assert.equal(state2.arrayBuffer, 0, `无流 status=${status} content-length=${contentLength || '(缺失)'} 不得 arrayBuffer 全量读取`);
+  }
+
+  // 无流小响应（Content-Length 已知且在上限内）：兼容路径仍可正常通过
+  {
+    const state3 = { bodyCancel: 0, readerCancel: 0, reads: 0, arrayBuffer: 0 };
+    const fixture = probeFixture({ status: 200, contentLength: String(MP3_BYTES.length), bytes: MP3_BYTES, state: state3 });
+    const result = await runProbe(fixture.response);
+    assert.equal(result.url, 'https://isure.stream.qqmusic.qq.com/' + probeFile);
+    assert.equal(state3.arrayBuffer, 1);
+  }
 });
 
 test('P2-5 提前返回取消响应体；重定向后复验最终地址并返回最终 URL', async () => {
@@ -702,7 +757,7 @@ test('P2-5 提前返回取消响应体；重定向后复验最终地址并返回
   // 合法官方重定向：返回复验后的最终 URL
   {
     const finalUrl = 'https://aqqmusic.tc.qq.com/redirected/' + probeFile;
-    const { response } = probeFixture({ status: 206, url: finalUrl, bytes: MP3_BYTES });
+    const { response } = probeFixture({ status: 206, url: finalUrl, contentLength: String(MP3_BYTES.length), bytes: MP3_BYTES });
     const { url } = await runProbe(response);
     assert.equal(url, finalUrl);
   }
