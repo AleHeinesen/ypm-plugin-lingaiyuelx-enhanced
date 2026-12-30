@@ -1,4 +1,5 @@
 {
+  "当前音质未能取得完整音频，备用音源也未成功。请稍后重试或切换音质。": "Full audio was unavailable at this quality, including from backup sources. Try again later or change the quality.",
   "音源来源": "Source selection",
   "自动": "Auto",
   "手动": "Manual",

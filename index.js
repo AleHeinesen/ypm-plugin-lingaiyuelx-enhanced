@@ -1674,7 +1674,8 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
     return cloneStreamResult(result);
   }
   const officialMatches = officialCache(activeAccountStamp());
-  const notice = { trackId: value, silent };
+  // The host may retry another tier before reporting the final error.
+  const notice = { trackId: value, silent, deferFailure: true };
   let shared;
   shared = streamOnce({ id: value, quality, notice, officialMatches }).then((result) => {
     rememberRecentStream(key, result, notice.announce);
@@ -1713,13 +1714,7 @@ async function streamOnce({ id: value, quality, notice, officialMatches }) {
     const failure = auto?.unavailableError || auto?.error;
     if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
     if (!canFallback(provider, failure)) throw failure;
-    const officialError = failure.message || '';
-    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure(notice, (err && err.message) || officialError);
-      return null;
-    });
-    if (direct) return direct;
-    throw failure;
+    return withBackup(failure);
   }
   const bridgeProvider = officialBridgeProvider();
   const fallbackTarget = otherProvider(provider);
@@ -1756,16 +1751,15 @@ async function streamOnce({ id: value, quality, notice, officialMatches }) {
     // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，
     // 第三方音源往往支持同一个平台，能直接换到可播地址。
     // 这条比「按歌名去别的平台搜」准确得多，不会搜错版本。
-    const officialError = e && e.message ? e.message : '';
-    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure(notice, (err && err.message) || officialError);
-      return null;
-    });
-    if (direct) return direct;
+    return withBackup(e);
+  }
 
-    // 官方 ID 这条路也失败，直接报原始错误。
-    // 不再按歌名去酷我搜（内置那条路命中率低，而且容易匹配到翻唱）。
-    throw e;
+  async function withBackup(original) {
+    const direct = await tryLuoxueWithId(provider, id, quality, original.message || '', deadline, startedAt)
+      .catch(() => null);
+    if (direct) return direct;
+    if (!notice.backupAttempted || original.code !== 'unavailable') throw original;
+    throw Object.assign(new Error(t('当前音质未能取得完整音频，备用音源也未成功。请稍后重试或切换音质。')), { code: 'failed', retryable: true });
   }
 
   /** 用当前平台的官方 ID 直接向洛雪音源要地址 */

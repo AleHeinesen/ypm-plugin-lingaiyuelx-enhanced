@@ -1,4 +1,5 @@
 {
+  "当前音质未能取得完整音频，备用音源也未成功。请稍后重试或切换音质。": "No se pudo obtener el audio completo con esta calidad de ninguna fuente. Inténtalo más tarde o cambia la calidad.",
   "音源来源": "Selección de fuente",
   "自动": "Automático",
   "手动": "Manual",

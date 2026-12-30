@@ -2048,7 +2048,7 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
 
 async function notifyResolutionFailure(notice, reason) {
   try {
-    if (notice && notice.silent) return;
+    if (notice?.silent || notice?.deferFailure) return;
     if (!noticeToastsEnabled()) return;
     if (!(await noticeIsLive(notice))) return;
     const detail = clipToastText(cleanErrorText(reason) || t('未知错误'), 52) || t('未知错误');
@@ -2605,6 +2605,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (remaining < 1000) return { status: 'budget' };
     tried.add(sig);
     attempted++;
+    if (notice && typeof notice === 'object') notice.backupAttempted = true;
     const startedAt = Date.now();
     const elapsedMs = () => (Date.now() - startedAt) + 'ms';
     const reqLabel = qualityLabel(targetQuality);

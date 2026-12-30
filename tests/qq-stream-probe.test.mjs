@@ -258,3 +258,27 @@ test('a complete response uses the full Content-Length', async () => {
   assert.equal(result.size, 2048);
   assert.equal(result.sizeVerified, true);
 });
+
+test('a failed backup does not blame membership or expose provider errors', async () => {
+  files.set('luoxue/scripts.json', JSON.stringify({ order: ['Offline'], scripts: [{
+    name: 'Offline', importedAt: 1, enabled: true,
+    source: `// @name Offline
+      lx.on(lx.EVENT_NAMES.request, () => { throw new Error('private-value'); });
+      lx.send(lx.EVENT_NAMES.inited, { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });`,
+  }] }));
+  settings.set('fallback', 'true');
+  vkeyError = Object.assign(new Error('denied'), { code: 'unavailable' });
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => new URL(url).hostname === 'u.y.qq.com'
+    ? Response.json({ req_0: { data: { midurlinfo: [{ purl: '', result: 1 }] } } })
+    : original(url, init);
+  try {
+    settings.set('fallback', 'false');
+    await assert.rejects(fromPlugin(), { code: 'unavailable' });
+    settings.set('fallback', 'true');
+    for (const mode of ['off', 'auto']) {
+      settings.set('officialBridge', mode);
+      await assert.rejects(fromPlugin(), e => e.code === 'failed' && e.retryable && /备用/.test(e.message) && !/private-value|会员/.test(e.message));
+    }
+  } finally { globalThis.fetch = original; }
+});
