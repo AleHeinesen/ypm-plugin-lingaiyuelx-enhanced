@@ -430,7 +430,7 @@ test('断点续测 5：重启对账 cancelled 快照可直接续测，旧快照�
     platform: 'wy', qualities: ['128k', '320k'],
     track: { key: track.key, provider: 'netease', id: track.key, platform: 'wy', title: track.title, artist: 'Tester' },
     totalSteps: 2, completedSteps: 0, current: null,
-    results: [{ name: '重启源', sources: ['wy'], cells: {} }],
+    results: [{ name: '重启源', sources: ['wy'], selectedBackends: ['b1'], cells: {} }],
     summary: {},
   };
   const files = makeFiles({
@@ -445,8 +445,9 @@ test('断点续测 5：重启对账 cancelled 快照可直接续测，旧快照�
   assert.equal(reconciled.status, 'cancelled');
   assert.match(reconciled.cancelReason || '', /重启/);
   assert.deepEqual(reconciled.sources, ['重启源']);
+  assert.deepEqual(reconciled.backends, { '重启源': ['b1'] }, '对账从 selectedBackends 可靠反推后端范围');
   assert.equal(calls.length, 0, '仅重载/对账不应产生任何取址请求');
-  const first = await manager.startEvaluation({ track, ...opts, resume: true, resumeId: reconciled.id });
+  const first = await manager.startEvaluation({ track, ...opts, resume: true, resumeId: reconciled.id, backends: { '重启源': ['b1'] } });
   assert.equal(first.started, true);
   await waitUntil(() => manager.getEvaluation(reconciled.id).status === 'done');
   assert.equal(manager.getEvaluation(reconciled.id).completedSteps, 2);
@@ -458,7 +459,7 @@ test('断点续测 5：重启对账 cancelled 快照可直接续测，旧快照�
   const rejected = await manager2.startEvaluation({ track, ...opts, resume: true });
   assert.equal(rejected.started, false);
   assert.equal(rejected.resumeRejected, true);
-  assert.match(rejected.error, /缺少完整范围信息|请开始新一轮评测/);
+  assert.match(rejected.error, /缺少后端范围信息|缺少完整范围信息|请开始新一轮评测/);
   assert.equal(calls.length, 2, '拒绝路径不得发起新请求');
   const fresh = await manager2.startEvaluation({ track, ...opts });
   assert.equal(fresh.started, true);
@@ -540,4 +541,212 @@ test('断点续测 7：全部完成或 done 状态不能启动续测，快照排
   assert.equal(snap.results.length, 1);
   assert.equal(Object.keys(snap.results[0].cells).length, 2);
   assert.deepEqual(files.evalWrites.length >= 1, true);
+});
+
+test('P1：续测启动快照总分母即完整格数，启动期取消落盘分母一致且不跑任何步骤', async () => {
+  const calls = [];
+  let gateBlock = false;
+  let gateRelease = null;
+  let apiGate = null;
+  const armGate = () => {
+    gateBlock = true;
+    apiGate = new Promise((resolve) => { gateRelease = resolve; });
+  };
+  const releaseGate = () => {
+    gateBlock = false;
+    if (gateRelease) gateRelease();
+    gateRelease = null;
+  };
+  const files = makeFiles();
+  const entry = makeEntry('分母源', async (source, quality) => {
+    calls.push(quality);
+    return urlFor('分母源', quality);
+  });
+  const entries = [entry];
+  const api = {
+    getLoadedSourcesForHealth: async () => entries,
+    listSources: () => entries,
+    listSourceBackends: () => ({ name: '分母源', backends: [{ key: 'b1' }] }),
+    probeAudioUrl: mockProbe,
+  };
+  setEvaluationTimeoutsForTest({ stepMs: 3000, roundMs: 20000, probeUrl: mockProbe });
+  const manager = createSourceManager({
+    getApi: async () => {
+      if (gateBlock) await apiGate;
+      return api;
+    },
+    files,
+    log: () => {},
+    getSettings: () => ({}),
+  });
+  const track = makeTrack();
+  const opts = { ...baseOpts(), qualities: ['128k', '320k', 'flac'], sources: ['分母源'] };
+  const first = await manager.startEvaluation({ track, ...opts });
+  await waitUntil(() => manager.getEvaluation(first.job.id).completedSteps === 2);
+  manager.cancelEvaluation(first.job.id);
+  await waitUntil(() => manager.getEvaluation(first.job.id).status === 'cancelled');
+  // 等原 run 收尾，避免残留定时器干扰后续续测启动窗口
+  await sleep(40);
+  const before = manager.getEvaluation(first.job.id);
+  assert.equal(before.status, 'cancelled');
+  assert.equal(before.totalSteps, 3);
+  assert.equal(before.completedSteps, 2);
+
+  // 第一段：正常续测启动立即返回时 totalSteps 必须是完整分母 3，而不是已完成数 2
+  const resumed = await manager.startEvaluation({ track, ...opts, resume: true, resumeId: before.id });
+  assert.equal(resumed.started, true, resumed.error || '正常续测应启动');
+  assert.equal(resumed.job.totalSteps, 3, '启动快照分母必须为完整总格数');
+  assert.equal(resumed.job.completedSteps, 2, '启动快照分子为已落盘格数');
+  assert.equal(manager.getEvaluation(before.id).totalSteps, 3, '轮询快照分母不跳变');
+  manager.cancelEvaluation(resumed.job.id);
+  await waitUntil(() => manager.getEvaluation(before.id).status === 'cancelled');
+  await sleep(40);
+  calls.length = 0;
+
+  // 第二段：getApi 尚未 resolve 的启动窗口立即点停止，不得卡死、不得进入 run
+  armGate();
+  const pendingResume = manager.startEvaluation({ track, ...opts, resume: true, resumeId: before.id });
+  await sleep(0);
+  const mid = manager.getEvaluation(before.id);
+  assert.equal(mid.status, 'running');
+  assert.equal(mid.totalSteps, 3, '等待 getApi 期间快照分母已是完整总格数');
+  assert.equal(mid.completedSteps, 2);
+  const stopped = manager.cancelEvaluation(before.id);
+  assert.equal(stopped.cancelled, true);
+  assert.equal(stopped.job.totalSteps, 3, '启动期取消落盘分母必须是完整总格数');
+  assert.equal(stopped.job.status, 'cancelled');
+  const persisted = JSON.parse(files.map.get('luoxue/evaluation.json'));
+  assert.equal(persisted.totalSteps, 3, '落盘文件分母必须是完整总格数');
+  assert.equal(persisted.completedSteps, 2);
+  assert.equal(persisted.status, 'cancelled');
+  releaseGate();
+  const settled = await Promise.race([
+    pendingResume,
+    sleep(3000).then(() => { throw new Error('取消后 getApi 放行仍超时未返回'); }),
+  ]);
+  assert.equal(settled.started, false, '启动期取消后 startEvaluation 必须提前返回');
+  assert.equal(settled.cancelled, true);
+  await sleep(50);
+  assert.equal(calls.length, 0, '启动期已取消的任务不得继续执行任何格');
+  assert.equal(manager.getEvaluation(before.id).totalSteps, 3, 'run 启动后分母也不得跳变');
+  assert.equal(manager.getEvaluation(before.id).status, 'cancelled');
+  setEvaluationTimeoutsForTest({ stepMs: 3000, roundMs: 20000, probeUrl: null });
+});
+
+test('P2-1：backends 键顺序与数组顺序不影响范围签名，不同后端集合仍拒绝续测', async () => {
+  const f = loadFrontendHelpers();
+  const a = { x: ['b2', 'b1'], y: ['b3'] };
+  const b = { y: ['b3'], x: ['b1', 'b2'] };
+  assert.equal(f.evalScopeSignature({ track: { key: 'k' }, platform: 'wy', qualities: ['128k'], sources: ['x', 'y'], backends: a }),
+    f.evalScopeSignature({ track: { key: 'k' }, platform: 'wy', qualities: ['128k'], sources: ['y', 'x'], backends: b }),
+    '前端签名对 backends 键顺序与数组顺序不敏感');
+  assert.notEqual(f.evalScopeSignature({ track: { key: 'k' }, platform: 'wy', qualities: ['128k'], sources: ['x', 'y'], backends: a }),
+    f.evalScopeSignature({ track: { key: 'k' }, platform: 'wy', qualities: ['128k'], sources: ['x', 'y'], backends: { x: ['b2'], y: ['b3'] } }));
+
+  // 后端校验：相同范围仅 backends 键顺序/数组顺序不同时续测通过；不同后端集合拒绝
+  const track = makeTrack();
+  const legacy = {
+    id: 'eval-order-subset', status: 'cancelled', cancelRequested: true,
+    createdAt: Date.now() - 10000, startedAt: Date.now() - 10000, finishedAt: Date.now() - 5000,
+    platform: 'wy', qualities: ['128k'], sources: ['顺序源'],
+    track: { key: track.key, provider: 'netease', id: track.key, platform: 'wy', title: track.title, artist: 'Tester' },
+    totalSteps: 1, completedSteps: 0, current: null,
+    backends: { '顺序源': ['b2', 'b1'] },
+    results: [{ name: '顺序源', sources: ['wy'], cells: {} }],
+    summary: {},
+  };
+  const opts = { ...baseOpts(), qualities: ['128k'], sources: ['顺序源'] };
+  const files = makeFiles({ 'luoxue/evaluation.json': JSON.stringify(legacy) });
+  const manager = makeManager(files, [makeEntry('顺序源', async (source, quality) => urlFor('顺序源', quality))]);
+  const ok = await manager.startEvaluation({ track, ...opts, backends: { '顺序源': ['b1', 'b2'] }, resume: true, resumeId: legacy.id });
+  assert.equal(ok.started, true, '相同后端集合不同顺序应通过服务端校验');
+  await waitUntil(() => manager.getEvaluation(legacy.id).status === 'done');
+
+  const legacy2 = { ...legacy, id: 'eval-order-mismatch', results: [{ name: '顺序源', sources: ['wy'], cells: {} }] };
+  const files2 = makeFiles({ 'luoxue/evaluation.json': JSON.stringify(legacy2) });
+  const manager2 = makeManager(files2, [makeEntry('顺序源', async (source, quality) => urlFor('顺序源', quality))]);
+  const rejected = await manager2.startEvaluation({ track, ...opts, backends: { '顺序源': ['b2'] }, resume: true, resumeId: legacy2.id });
+  assert.equal(rejected.started, false);
+  assert.equal(rejected.resumeRejected, true, '不同后端集合仍须拒绝');
+});
+
+test('P2-2：旧快照无顶层 backends 时按 selectedBackends 可靠反推并只用子集，缺失则拒绝不静默放宽', async () => {
+  const requests = [];
+  const allowlists = [];
+  const entry = makeEntry('旧源', async (source, quality) => {
+    requests.push(quality);
+    return urlFor('旧源', quality);
+  }, {
+    multiBackend: true, dynamicMultiBackend: true, backendCount: 3,
+    backendStatus: () => ({ observedCount: 3, totalCount: 3, dynamicMultiBackend: true, abandonedFailures: 0, backendCount: 3 }),
+    setBackendAllowlist: (selected) => { allowlists.push([...selected]); },
+  });
+  const track = makeTrack();
+  const opts = { ...baseOpts(), qualities: ['128k'], sources: ['旧源'], backends: { '旧源': ['b1'] } };
+  // 旧格式 cancelled 快照：没有顶层 backends，只有 results[].selectedBackends 限定了子集 b1
+  const legacy = {
+    id: 'eval-legacy-subset', status: 'cancelled', cancelRequested: true,
+    createdAt: Date.now() - 10000, startedAt: Date.now() - 10000, finishedAt: Date.now() - 5000,
+    platform: 'wy', qualities: ['128k'], sources: ['旧源'],
+    track: { key: track.key, provider: 'netease', id: track.key, platform: 'wy', title: track.title, artist: 'Tester' },
+    totalSteps: 1, completedSteps: 0, current: null,
+    results: [{ name: '旧源', sources: ['wy'], selectedBackends: ['b1'], cells: {} }],
+    summary: {},
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(legacy, 'backends'), false);
+  const files = makeFiles({ 'luoxue/evaluation.json': JSON.stringify(legacy) });
+  setEvaluationTimeoutsForTest({ stepMs: 3000, roundMs: 20000, probeUrl: mockProbe });
+  const manager = makeManager(files, [entry]);
+  const loaded = manager.getLastEvaluation();
+  assert.deepEqual(loaded.backends, { '旧源': ['b1'] }, '旧快照缺顶层 backends 时按 selectedBackends 可靠反推');
+  const resumed = await manager.startEvaluation({ track, ...opts, resume: true, resumeId: legacy.id });
+  assert.equal(resumed.started, true, resumed.error || '反推子集应允许续测');
+  assert.deepEqual(resumed.job.backends, { '旧源': ['b1'] });
+  await waitUntil(() => manager.getEvaluation(legacy.id).status === 'done');
+  const resumedJob = manager.getEvaluation(legacy.id);
+  assert.deepEqual(resumedJob.backends, { '旧源': ['b1'] }, '续测使用反推的受限后端子集 b1');
+  assert.deepEqual(resumedJob.results[0].selectedBackends, ['b1'], '不触碰其它后端');
+  assert.deepEqual(allowlists, [['b1']], '后端 allowlist 仅按反推子集 b1 设置');
+  assert.deepEqual(requests, ['128k']);
+  const persisted = JSON.parse(files.map.get('luoxue/evaluation.json'));
+  assert.deepEqual(persisted.backends, { '旧源': ['b1'] });
+
+  // 显式 backends:{}（明确不限后端）与缺字段 undefined 必须区分：显式 {} 仍可续测
+  const explicit = {
+    ...legacy,
+    id: 'eval-explicit-all',
+    backends: {},
+    results: [{ name: '旧源', sources: ['wy'], cells: {} }],
+  };
+  const filesExplicit = makeFiles({ 'luoxue/evaluation.json': JSON.stringify(explicit) });
+  const managerExplicit = makeManager(filesExplicit, [makeEntry('旧源', async (source, quality) => urlFor('旧源', quality))]);
+  const explicitOpts = { ...baseOpts(), qualities: ['128k'], sources: ['旧源'] };
+  const all = await managerExplicit.startEvaluation({ track, ...explicitOpts, resume: true, resumeId: explicit.id });
+  assert.equal(all.started, true, all.error || '显式 backends:{} 不应被当成缺失拒绝');
+  await waitUntil(() => managerExplicit.getEvaluation(explicit.id).status === 'done');
+
+  // 连 selectedBackends 也缺失的旧快照：明确拒绝，不补 {} 放宽
+  const legacyNoBackends = {
+    ...legacy, id: 'eval-legacy-no-backends',
+    results: [{ name: '旧源', sources: ['wy'], cells: {} }],
+  };
+  assert.equal(Object.prototype.hasOwnProperty.call(legacyNoBackends, 'backends'), false);
+  const files3 = makeFiles({ 'luoxue/evaluation.json': JSON.stringify(legacyNoBackends) });
+  const calls3 = [];
+  const manager3 = makeManager(files3, [makeEntry('旧源', async (source, quality) => { calls3.push(quality); return urlFor('旧源', quality); })]);
+  const rejected = await manager3.startEvaluation({ track, ...opts, resume: true, resumeId: legacyNoBackends.id });
+  assert.equal(rejected.started, false);
+  assert.equal(rejected.resumeRejected, true);
+  assert.match(rejected.error, /缺少后端范围信息|请开始新一轮评测/);
+  assert.equal(calls3.length, 0);
+  const raw3 = JSON.parse(files3.map.get('luoxue/evaluation.json'));
+  assert.equal(raw3.backends, undefined, '不得把缺失 backends 补成 {} 静默放宽');
+  setEvaluationTimeoutsForTest({ stepMs: 3000, roundMs: 20000, probeUrl: null });
+});
+
+test('P2-3：范围已变更或不可续测时主按钮文案保持「开始评测」', () => {
+  const htmlText = readFileSync(new URL('../console/index.html', import.meta.url), 'utf8');
+  const scriptText = htmlText.match(/<script>([\s\S]*?)<\/script>/)?.[1] || '';
+  assert.match(scriptText, /startBtn\.textContent\s*=.*resumeInfo\.canResume\s*\?\s*'重新开始评测'\s*:\s*'开始评测'/,
+    '主按钮文案仅在可续测时显示「重新开始评测」');
 });

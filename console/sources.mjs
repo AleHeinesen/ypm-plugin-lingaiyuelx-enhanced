@@ -2154,9 +2154,11 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     saved.cancelReason = '评测进程已重启，原任务已自动复位为已停止';
     saved.finishedAt = Number(saved.finishedAt) || now();
     saved.updatedAt = now();
-    // 对账复位时补足续测所需的范围字段（尽量从结果 job 与当前配置推断，缺失则明确留空由续测拒绝）
-    if (!Array.isArray(saved.sources)) saved.sources = (saved.results || []).map((item) => item && item.name).filter(Boolean);
-    if (!saved.backends || typeof saved.backends !== 'object') saved.backends = {};
+    // 对账复位时尽量从结果条目可靠反推续测范围；无法确认则保持缺失，由续测明确拒绝而非静默放宽
+    if (!Array.isArray(saved.sources)) {
+      saved.sources = (saved.results || []).map((item) => item && item.name).filter(Boolean);
+    }
+    ensureInferredBackends(saved);
     const snapshot = trimEvaluationJobForSnapshot(saved, EVAL_STORAGE_LIMITS, MAX_EVALUATION_STORED_BYTES);
     savedEvaluation = snapshot;
     writeJson(EVALUATION_FILE, snapshot);
@@ -2170,6 +2172,34 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!Array.isArray(raw.results) || !Array.isArray(raw.qualities)) return null;
     if (raw.results.some((item) => !item || typeof item !== 'object' || Array.isArray(item))) return null;
     return raw;
+  }
+
+  /** 旧快照缺顶层 backends 时，仅当每条结果的 selectedBackends 都是可信字符串数组才反推；冲突/缺失返回 null */
+  function inferBackendsFromResults(results) {
+    if (!Array.isArray(results) || !results.length) return null;
+    const inferred = {};
+    for (const item of results) {
+      if (!item || typeof item !== 'object' || !item.name || typeof item.name !== 'string') return null;
+      if (UNSAFE_SNAPSHOT_KEYS.has(item.name)) return null;
+      if (!Array.isArray(item.selectedBackends)) return null;
+      const keys = item.selectedBackends.map(String);
+      if (keys.some((key) => !key || UNSAFE_SNAPSHOT_KEYS.has(key))) return null;
+      const sorted = [...new Set(keys)].sort();
+      if (Object.prototype.hasOwnProperty.call(inferred, item.name) &&
+        JSON.stringify(inferred[item.name]) !== JSON.stringify(sorted)) return null;
+      inferred[item.name] = sorted;
+    }
+    return inferred;
+  }
+
+  /** 缺失/非法 backends 的快照尝试按 selectedBackends 可靠反推；显式空对象 {} 保留为「不限制后端」 */
+  function ensureInferredBackends(job) {
+    if (!job || typeof job !== 'object') return false;
+    if (job.backends && typeof job.backends === 'object' && !Array.isArray(job.backends)) return false;
+    const inferred = inferBackendsFromResults(job.results);
+    if (!inferred) return false;
+    job.backends = inferred;
+    return true;
   }
 
   /** 规范化快照中的可选范围字段；旧快照缺字段时用 null 标识「未知」，绝不当成空范围静默错跑 */
@@ -2207,6 +2237,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
   function scopeSignature(scope) {
     if (!scope) return '';
     const track = scope.track || {};
+    const backends = scope.backends && typeof scope.backends === 'object' && !Array.isArray(scope.backends)
+      ? Object.keys(scope.backends).sort().map((name) => [name, scope.backends[name]])
+      : null;
     return JSON.stringify([
       String(track.key || ''),
       String(track.id || ''),
@@ -2215,12 +2248,15 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       String(scope.platform || ''),
       scope.qualities || [],
       scope.sources || [],
-      scope.backends || {},
+      backends,
     ]);
   }
 
   /** 服务端范围一致性校验：只信任 job 快照保存的完整范围，不信任前端传入的进度 */
   function verifyResumeScope(job, request) {
+    if (job && (!job.backends || typeof job.backends !== 'object' || Array.isArray(job.backends))) {
+      return { ok: false, reason: '历史评测快照缺少后端范围信息，无法确认原后端选择，不支持精确续测，请开始新一轮评测' };
+    }
     const saved = canonicalScopeOf(job);
     if (!saved) {
       return { ok: false, reason: '历史评测快照缺少完整范围信息（歌曲/平台/档位/音源/后端），不支持精确续测，请开始新一轮评测' };
@@ -2232,8 +2268,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       .map((q) => String(q || '').toLowerCase()))].sort();
     const requestedSources = [...new Set((Array.isArray(request && request.sources) ? request.sources : [])
       .map(String))].sort();
-    const rawBackends = request && request.backends && typeof request.backends === 'object' && !Array.isArray(request.backends)
-      ? request.backends : null;
+    const rawBackends = request && (request.backends === undefined || request.backends === null ||
+      (typeof request.backends === 'object' && !Array.isArray(request.backends)))
+      ? (request.backends || {}) : null;
     let requestedBackends = null;
     if (rawBackends) {
       requestedBackends = {};
@@ -2293,6 +2330,8 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         savedEvaluation = normalizeSavedEvaluation(readJson(EVALUATION_FILE, null));
         savedEvaluationLoaded = true;
         reconcileSavedEvaluation();
+        // 已停止的旧格式快照也尽量按 selectedBackends 可靠反推后端范围；无法反推则保持缺失由续测拒绝
+        ensureInferredBackends(savedEvaluation);
       } catch (e) {
         savedEvaluation = null;
         savedEvaluationLoaded = true;
@@ -2441,10 +2480,13 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       job.backends = normalizedBackends;
       delete job.resumeOf;
       job.resumedAt = createdAt;
-      job.totalSteps = job.results.reduce((sum, item) => sum + (item && item.cells && typeof item.cells === 'object'
+      // 启动快照即使用最终总分母（results × qualities），绝不以「已完成数」当分母；
+      // 后续异步准备完成后按同一口径复核，保证启动/运行/完成/启动期取消全程分母一致
+      job.totalSteps = job.results.length * job.qualities.length;
+      job.completedSteps = job.results.reduce((sum, item) => sum + (item && item.cells && typeof item.cells === 'object'
         ? job.qualities.filter((quality) => Object.prototype.hasOwnProperty.call(item.cells, quality) && item.cells[quality]).length
         : 0), 0);
-      if (job.totalSteps < job.completedSteps) job.totalSteps = job.completedSteps;
+      if (job.completedSteps > job.totalSteps) job.completedSteps = job.totalSteps;
     }
     const abortController = typeof AbortController === 'function' ? new AbortController() : null;
     const signal = abortController ? abortController.signal : null;
@@ -2505,6 +2547,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         job.totalSteps = job.results.length * job.qualities.length;
         job.completedSteps = job.results.reduce((sum, item) => sum + job.qualities.filter(
           (quality) => Object.prototype.hasOwnProperty.call(item.cells, quality) && item.cells[quality]).length, 0);
+        if (job.completedSteps > job.totalSteps) job.completedSteps = job.totalSteps;
       } else {
         job.totalSteps = entries.length * requestedQualities.length;
         job.results = entries.map((entry) => {

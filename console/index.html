@@ -2188,13 +2188,13 @@ function evalScopeSignature(scope) {
     ? [...new Set(scope.qualities.map((q) => String(q || '').toLowerCase()))].sort() : [];
   const sources = Array.isArray(scope.sources)
     ? [...new Set(scope.sources.map((s) => String(s || '')))].sort() : [];
-  const backends = {};
-  if (scope.backends && typeof scope.backends === 'object' && !Array.isArray(scope.backends)) {
-    for (const [name, keys] of Object.entries(scope.backends)) {
-      if (name === '__proto__' || name === 'constructor' || name === 'prototype' || !Array.isArray(keys)) continue;
-      backends[name] = [...new Set(keys.map(String))].sort();
-    }
-  }
+  const backends = scope.backends && typeof scope.backends === 'object' && !Array.isArray(scope.backends)
+    ? Object.keys(scope.backends).sort().map((name) => {
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') return null;
+      const keys = scope.backends[name];
+      return Array.isArray(keys) ? [name, [...new Set(keys.map(String))].sort()] : null;
+    }).filter(Boolean)
+    : null;
   return JSON.stringify([
     String(track.key || ''), String(track.id || ''), String(track.title || ''), String(track.provider || ''),
     String(scope.platform || '').toLowerCase(),
@@ -2840,7 +2840,7 @@ function renderEvalControls() {
         : '');
   }
   startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length || emptyBackendSources.length > 0 || backendConflicts.length > 0;
-  startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : (resumeInfo.remaining ? '重新开始评测' : '开始评测');
+  startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : (resumeInfo.canResume ? '重新开始评测' : '开始评测');
   if (resumeBtn) {
     resumeBtn.hidden = running || !resumeInfo.remaining;
     resumeBtn.disabled = evalState.starting || evalState.resuming || !resumeInfo.canResume;
