@@ -691,6 +691,7 @@
           <span id="eval-estimate" class="estimate">请先选择评测歌曲。</span>
           <div class="run-actions">
             <button class="danger" id="btn-eval-cancel" type="button" hidden>停止评测</button>
+            <button class="ghost" id="btn-eval-resume" type="button" hidden disabled>继续评测</button>
             <button class="primary" id="btn-eval-start" type="button" disabled>开始评测</button>
           </div>
         </div>
@@ -2174,7 +2175,94 @@ const evalState = {
   pollFailures: 0,
   starting: false,
   detail: null,
+  resumable: null,
+  resuming: false,
+  scopeMismatch: '',
 };
+
+/** 快照范围签名：歌曲 / 平台 / 档位 / 音源 / 后端选择与服务端口径一致 */
+function evalScopeSignature(scope) {
+  if (!scope || typeof scope !== 'object') return '';
+  const track = scope.track && typeof scope.track === 'object' ? scope.track : {};
+  const qualities = Array.isArray(scope.qualities)
+    ? [...new Set(scope.qualities.map((q) => String(q || '').toLowerCase()))].sort() : [];
+  const sources = Array.isArray(scope.sources)
+    ? [...new Set(scope.sources.map((s) => String(s || '')))].sort() : [];
+  const backends = {};
+  if (scope.backends && typeof scope.backends === 'object' && !Array.isArray(scope.backends)) {
+    for (const [name, keys] of Object.entries(scope.backends)) {
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype' || !Array.isArray(keys)) continue;
+      backends[name] = [...new Set(keys.map(String))].sort();
+    }
+  }
+  return JSON.stringify([
+    String(track.key || ''), String(track.id || ''), String(track.title || ''), String(track.provider || ''),
+    String(scope.platform || '').toLowerCase(),
+    qualities, sources, backends,
+  ]);
+}
+
+/** 可续测任务的剩余格数（已写入 item.cells[quality] 的终态格，含失败/超时/冷却格，一律跳过） */
+function evalPendingResumeSteps(job) {
+  if (!job || !Array.isArray(job.results) || !Array.isArray(job.qualities)) return 0;
+  let pending = 0;
+  for (const item of job.results) {
+    if (!item || typeof item !== 'object') continue;
+    const cells = item.cells && typeof item.cells === 'object' && !Array.isArray(item.cells) ? item.cells : {};
+    for (const quality of job.qualities) {
+      if (!Object.prototype.hasOwnProperty.call(cells, quality) || !cells[quality] || typeof cells[quality] !== 'object') pending++;
+    }
+  }
+  return pending;
+}
+
+/** 当前面板选择与可续测任务的范围比对；返回 { canResume, remaining, reason } */
+function evalResumeAvailability(state, options = {}) {
+  const job = state && state.resumable;
+  if (!job || job.status !== 'cancelled') return { canResume: false, remaining: 0, reason: '' };
+  const remaining = evalPendingResumeSteps(job);
+  if (!remaining) return { canResume: false, remaining: 0, reason: '' };
+  const track = state.selectedTrack;
+  const entries = typeof options.sourceEntries === 'function' ? options.sourceEntries() : [];
+  const selectedEntries = Array.isArray(entries)
+    ? entries.filter((entry) => state.selectedSources && state.selectedSources.has(entry.name)) : [];
+  const wantedScope = typeof options.currentScope === 'function'
+    ? options.currentScope(state)
+    : {
+      track,
+      platform: state.platform,
+      qualities: CORE_QUALITIES.filter((quality) => state.qualities && state.qualities.has(quality)),
+      sources: selectedEntries.map((entry) => entry.name),
+      backends: {}, // 由 renderEvalControls 传入精确后端选择
+    };
+  const savedSig = Array.isArray(job.sources) && job.backends && typeof job.backends === 'object'
+    ? evalScopeSignature({
+      track: job.track, platform: job.platform,
+      qualities: job.qualities, sources: job.sources, backends: job.backends,
+    })
+    : '';
+  const wantedSig = evalScopeSignature(wantedScope);
+  if (!savedSig || savedSig !== wantedSig) {
+    return { canResume: false, remaining, reason: '评测范围已变更（歌曲/平台/档位/音源或后端与已停止任务不一致），请开始新一轮评测' };
+  }
+  return { canResume: true, remaining, reason: '' };
+}
+
+function evalCurrentScope(selectedEntries) {
+  const backends = {};
+  for (const entry of selectedEntries || []) {
+    const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
+    if (!sel) continue;
+    backends[entry.name] = [...sel.selected];
+  }
+  return {
+    track: evalState.selectedTrack,
+    platform: evalState.platform,
+    qualities: CORE_QUALITIES.filter((quality) => evalState.qualities.has(quality)),
+    sources: (selectedEntries || []).map((entry) => entry.name),
+    backends,
+  };
+}
 
 function lxPlatformsLabel(sources) {
   const names = { wy: '网易', tx: 'QQ', kw: '酷我', kg: '酷狗', mg: '咪咕' };
@@ -2702,6 +2790,7 @@ function renderEvalControls() {
   const estimate = $('#eval-estimate');
   const startBtn = $('#btn-eval-start');
   const cancelBtn = $('#btn-eval-cancel');
+  const resumeBtn = $('#btn-eval-resume');
   if (!estimate || !startBtn || !cancelBtn) return;
   const running = Boolean(evalState.job && evalState.job.status === 'running');
   const entries = evalSourceEntries();
@@ -2721,10 +2810,16 @@ function renderEvalControls() {
     const conflict = evalBackendSelectionConflict(entry, sel, evalState.platform);
     return conflict ? { entry, conflict } : null;
   }).filter(Boolean);
+  const resumeInfo = evalResumeAvailability(evalState, {
+    sourceEntries: evalSourceEntries,
+    currentScope: () => evalCurrentScope(selectedSources),
+  });
+  evalState.scopeMismatch = resumeInfo.reason || '';
   // 评测中/停止中不再提示「请先选择评测歌曲」，避免与「停止评测 / 评测中…」自相矛盾
   if (running) estimate.textContent = evalState.job && evalState.job.cancelRequested
     ? '正在停止评测，当前步骤中断后即结束。'
     : '评测进行中：可随时点「停止评测」立即中断当前步骤。';
+  else if (resumeInfo.reason) estimate.textContent = resumeInfo.reason;
   else if (!evalState.selectedTrack) estimate.textContent = '请先选择评测歌曲。';
   else if (!qualities.length) estimate.textContent = '请至少选择一个音质档位。';
   else if (!selectedSources.length) estimate.textContent = '请至少选择一个评测音源。';
@@ -2745,7 +2840,13 @@ function renderEvalControls() {
         : '');
   }
   startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length || emptyBackendSources.length > 0 || backendConflicts.length > 0;
-  startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : '开始评测';
+  startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : (resumeInfo.remaining ? '重新开始评测' : '开始评测');
+  if (resumeBtn) {
+    resumeBtn.hidden = running || !resumeInfo.remaining;
+    resumeBtn.disabled = evalState.starting || evalState.resuming || !resumeInfo.canResume;
+    resumeBtn.textContent = evalState.resuming ? '提交中…' : '继续评测（剩 ' + resumeInfo.remaining + ' 步）';
+    resumeBtn.title = resumeInfo.reason || '仅重测被中断、尚未落盘结果的格子；已完成格（含失败/超时格）跳过';
+  }
   cancelBtn.hidden = !running;
   cancelBtn.disabled = Boolean(evalState.job && evalState.job.cancelRequested);
   cancelBtn.textContent = evalState.job && evalState.job.cancelRequested ? '正在停止…' : '停止评测';
@@ -3396,11 +3497,14 @@ function renderEvaluationNow() {
   let currentText = '';
   if (running) {
     if (stopping) currentText = '正在停止评测，当前步骤已中断…';
-    else if (job.current) currentText = '正在评测 ' + job.current.source + ' · ' + lxQualityLabel(job.current.quality) + '（第 ' + job.current.index + '/' + job.current.total + ' 步）';
+    else if (job.current) currentText = (job.current.skipped ? '跳过已完成格 ' : '正在评测 ') + job.current.source + ' · ' + lxQualityLabel(job.current.quality) + '（第 ' + job.current.index + '/' + job.current.total + ' 步）';
     else currentText = '正在准备下一步…';
   } else if (job.status === 'done') currentText = '全部步骤已完成，结果已保存。';
-  else if (job.status === 'cancelled') currentText = job.cancelReason || '任务已停止，已完成的部分结果保留在下方。';
-  else currentText = job.error || '评测失败';
+  else if (job.status === 'cancelled') {
+    const remaining = evalPendingResumeSteps(job);
+    currentText = (job.cancelReason || '任务已停止，已完成的部分结果保留在下方。') +
+      (remaining ? ' 还剩 ' + remaining + ' 步未测，可点「继续评测」只测剩余步。' : '');
+  } else currentText = job.error || '评测失败';
   const track = job.track || {};
   progressBox.innerHTML = '<div class="progress-box"><div class="progress-head"><div class="progress-title">' + ico('music') +
     '<span>' + esc(track.title || '评测任务') + (track.artist ? ' · ' + esc(track.artist) : '') + '</span>' +
@@ -3467,6 +3571,7 @@ function renderEvaluationNow() {
 function applyEvaluationJob(job) {
   if (!job || !job.id) return;
   evalState.job = job;
+  evalState.resumable = job.status === 'cancelled' && evalPendingResumeSteps(job) > 0 ? job : null;
   try {
     localStorage.setItem('ypm-eval-last-id', job.id);
     if (job.status === 'running') localStorage.removeItem('ypm-eval-last-job');
@@ -3515,8 +3620,13 @@ function scheduleEvalPoll(id) {
   evalState.pollTimer = setTimeout(tick, 250);
 }
 
-async function startEvaluationJob() {
-  if (evalState.starting) return;
+async function startEvaluationJob(resume = false) {
+  if (evalState.starting || evalState.resuming) return;
+  const resumeJob = resume ? evalState.resumable : null;
+  if (resume && !resumeJob) {
+    toast(evalState.scopeMismatch || '没有可继续的已停止评测任务，请开始新一轮评测');
+    return;
+  }
   const track = evalState.selectedTrack;
   const qualities = CORE_QUALITIES.filter((quality) => evalState.qualities.has(quality));
   const entries = evalSourceEntries();
@@ -3540,22 +3650,28 @@ async function startEvaluationJob() {
   }
   stopEvalPoll();
   evalState.starting = true;
+  if (resume) evalState.resuming = true;
   renderEvalControls();
   try {
     const body = { trackKey: track.key, platform: evalState.platform, qualities, sources };
     if (Object.keys(backends).length) body.backends = backends;
+    if (resume) {
+      body.resume = true;
+      body.resumeId = resumeJob.id;
+    }
     const data = await api('/api/evaluate/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     applyEvaluationJob(data.job);
-    toast('评测已开始，结果会写入可用音源');
+    toast(resume ? '已继续评测，仅重测未完成的 ' + evalPendingResumeSteps(resumeJob) + ' 步' : '评测已开始，结果会写入可用音源');
     scheduleEvalPoll(data.job.id);
   } catch (err) {
-    toast('启动失败：' + (err && err.message ? err.message : String(err)));
+    toast(resume ? '续测失败：' + (err && err.message ? err.message : String(err)) : '启动失败：' + (err && err.message ? err.message : String(err)));
   } finally {
     evalState.starting = false;
+    evalState.resuming = false;
     renderEvalControls();
   }
 }
@@ -3623,9 +3739,13 @@ async function initEvaluation() {
   }
   try {
     const latest = await api('/api/evaluate/latest');
+    if (latest && latest.resumable && latest.resumable.id && Array.isArray(latest.resumable.results) && Array.isArray(latest.resumable.qualities)) {
+      evalState.resumable = latest.resumable;
+    }
     if (latest && latest.job && latest.job.id && Array.isArray(latest.job.results) && Array.isArray(latest.job.qualities)) {
       applyEvaluationJob(latest.job);
       if (latest.job.status === 'running') scheduleEvalPoll(latest.job.id);
+      renderEvalControls();
       return;
     }
   } catch (_) { /* 后台暂不可用时尝试本地缓存 */ }
@@ -3633,11 +3753,14 @@ async function initEvaluation() {
     const cached = JSON.parse(localStorage.getItem('ypm-eval-last-job') || 'null');
     if (cached && cached.id && cached.status && cached.status !== 'running' && Array.isArray(cached.results) && Array.isArray(cached.qualities)) {
       applyEvaluationJob(cached);
+      if (!evalState.resumable && cached.status === 'cancelled' && evalPendingResumeSteps(cached) > 0) evalState.resumable = cached;
+      renderEvalControls();
       return;
     }
     localStorage.removeItem('ypm-eval-last-job');
   } catch (_) { /* 忽略损坏的本地缓存 */ }
   renderEvaluation();
+  renderEvalControls();
 }
 
 function lxSignature(lx) {
@@ -5045,7 +5168,8 @@ $('#btn-eval-search')?.addEventListener('click', searchEvaluation);
 $('#eval-query')?.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') { event.preventDefault(); searchEvaluation(); }
 });
-$('#btn-eval-start')?.addEventListener('click', startEvaluationJob);
+$('#btn-eval-start')?.addEventListener('click', () => startEvaluationJob(false));
+$('#btn-eval-resume')?.addEventListener('click', () => startEvaluationJob(true));
 $('#btn-eval-cancel')?.addEventListener('click', cancelEvaluationJob);
 $('#eval-detail-modal')?.addEventListener('click', (event) => {
   if (event.target && event.target.id === 'eval-detail-modal') closeEvalDetail();

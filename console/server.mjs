@@ -1297,17 +1297,22 @@ const server = http.createServer(async (req, res) => {
       try {
         const api = await pluginApi();
         const backends = validateEvaluationBackends(api, body.backends);
+        const resume = body.resume === true;
         const result = await sourceManager.startEvaluation({
           track,
           platform: body.platform,
           qualities: body.qualities,
           sources: body.sources,
           ...(backends ? { backends } : {}),
+          resume,
+          resumeId: resume ? String(body.resumeId || '') : '',
         });
         if (!result.started) {
-          return json(res, 409, { error: '已有评测任务正在运行，请等待完成或先停止', ...result });
+          const message = result.resumeRejected ? (result.error || '评测范围已变更，请开始新一轮评测')
+            : '已有评测任务正在运行，请等待完成或先停止';
+          return json(res, 409, { error: message, ...result });
         }
-        log('开始音源评测：' + track.title + ' · ' + String(body.platform || ''));
+        log((resume ? '继续音源评测：' : '开始音源评测：') + track.title + ' · ' + String(body.platform || ''));
         return json(res, 200, { ok: true, ...result });
       } catch (e) {
         return json(res, 400, { error: e && e.message ? e.message : String(e) });
@@ -1323,7 +1328,9 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/evaluate/latest' && req.method === 'GET') {
       const job = sourceManager.getLastEvaluation();
-      return json(res, 200, { job: job || null });
+      const resumable = typeof sourceManager.getResumableEvaluation === 'function'
+        ? sourceManager.getResumableEvaluation('') : null;
+      return json(res, 200, { job: job || null, resumable: resumable || null });
     }
 
     if (url.pathname === '/api/evaluate/cancel' && req.method === 'POST') {
