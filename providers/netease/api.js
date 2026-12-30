@@ -1178,6 +1178,7 @@ const NETEASE_LIKED_CACHE_FILE = "netease-liked.json";
 const NETEASE_LIKED_KEYS = ["likedIds", "likedAt", "likedListId"];
 
 function neteaseHostCache() {
+  const host = getHost();
   return typeof host !== "undefined" && host && host.cache &&
     typeof host.cache.readText === "function" && typeof host.cache.write === "function"
     ? host.cache : null;

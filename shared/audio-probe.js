@@ -18,6 +18,7 @@ export const QUALITY_LABEL = {
   flac24bit: '24bit 无损',
   hires: 'Hi-Res',
   low: '低码率',
+  master: 'Master',
 };
 /** 控制台逐档评估与播放器回落实际会请求的三个核心音质档位（Hi-Res 与 FLAC 统一归纳为无损） */
 export const CORE_QUALITIES = ['128k', '320k', 'flac'];

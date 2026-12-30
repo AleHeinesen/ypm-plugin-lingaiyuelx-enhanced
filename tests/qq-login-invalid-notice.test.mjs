@@ -89,8 +89,8 @@ const persistedAccount = (id = '100') => {
 
 let failed = false;
 async function runCase(name, fn) {
-  test(name, async () => {
-    try { await fn(); } catch (e) { failed = true; throw e; }
+  test(name, async (t) => {
+    try { await fn(t); } catch (e) { failed = true; throw e; }
   });
 }
 
@@ -149,8 +149,10 @@ await runCase('非 signIn 错误（unavailable / 业务失败）不标失效、�
   }
 });
 
-await runCase('account() 恢复有效凭据后清除 invalid，再次失效可再次提示', async () => {
+await runCase('account() 恢复有效凭据后清除 invalid，再次失效可再次提示', async (t) => {
   reset();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
   handler = async (call) => (call.method === 'get_song_detail_yqq' ? signInExpired() : profileOk());
   await nowPlaying({ track: { id: 'midFirst' } });
   assert.equal(savedAccount().invalid, true);

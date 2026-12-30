@@ -223,6 +223,16 @@ test('live 自动官方模式：第一次失败第二次成功会重试一次并
   assert.equal(toasts.filter((m) => /无可用音源/.test(m)).length, 1, '最终失败只 toast 一次');
 });
 
+test('the host can defer final errors while it tries other tiers', async () => {
+  resetState();
+  installFetch();
+  currentTrack = 'netease:1009';
+  officialPlan = ['unavailable', 'unavailable'];
+  await assert.rejects(stream({ id: currentTrack, quality: 'high', deferFailure: true }), { code: 'unavailable' });
+  assert.equal(neteaseStreamCalls, 2);
+  assert.equal(toasts.filter((text) => /无可用音源/.test(text)).length, 0);
+});
+
 test('live 指定音源：第一次失败第二次成功（重跑指定源、无错误 toast）；两次失败只报错一次；signIn/unsupported 不重试', async () => {
   resetState();
   installFetch();

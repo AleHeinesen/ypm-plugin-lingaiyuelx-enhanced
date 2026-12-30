@@ -9,22 +9,19 @@
 //   因此首次访问不能强求 host 已存在；
 // - fail-closed 执行前调用 captureHostForIsolation()，之后永远只返回已捕获的引用，
 //   不再信任可能被不可信脚本改写的 globalThis.host。
-let capturedHost = (typeof globalThis !== 'undefined' && globalThis.host) ? globalThis.host : null;
+let capturedHost;
 let captureLocked = false;
 
 export function getHost() {
-  if (capturedHost) return capturedHost;
-  if (captureLocked) return undefined;
-  const current = typeof globalThis !== 'undefined' ? globalThis.host : null;
-  if (current) capturedHost = current;
-  return capturedHost || undefined;
+  if (captureLocked) return capturedHost;
+  return typeof globalThis !== 'undefined' ? globalThis.host : undefined;
 }
 
 /** 锁定并返回已捕获的 host；随后调用方负责从 globalThis 删除宿主能力。 */
 export function captureHostForIsolation() {
-  const current = getHost();
+  if (!captureLocked) capturedHost = getHost();
   captureLocked = true;
-  return current;
+  return capturedHost;
 }
 
 export function isHostCaptureLocked() {

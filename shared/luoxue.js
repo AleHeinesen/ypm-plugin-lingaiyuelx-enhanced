@@ -7398,7 +7398,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
       // 每个调用者仍由 awaitResolveFlight 按自己的 deadline/signal 独立返回。
       const hit = await resolveFromScripts({
         scripts, source, quality, mode, musicInfo,
-        notice: flight,
+        notice: sharedFlight,
         officialError,
         startedAt,
         deadline: sharedDeadline,
@@ -7419,6 +7419,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   // 无 notice 的直调/测试与预取 caller 维持原有到点返回 null 语义。
   const liveWaitEligible = liveContext && live !== false && Boolean(notice) && !notice.silent;
   const waited = await awaitResolveFlight(flight, deadline, caller, { markTimedOut: !liveWaitEligible });
+  if (notice && flight.backupAttempted) notice.backupAttempted = true;
   if (waited.cancelled) return null;
   if (waited.timedOut) {
     console.warn('[luoxue] 同曲取址等待超时（共享请求继续）: ' + source + ' ' + quality);

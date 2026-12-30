@@ -360,7 +360,7 @@ runCase('网易云评论：真实 cursor 形态、热门/最新 offset 多页、
   assert.equal(first.total, 1969751);
   assert.equal(first.more, true);
   assert.equal(first.cursor, '2:normalHot#20');
-  assert.deepEqual(first.sorts, ['hot', 'new']);
+  assert.deepEqual(first.sorts, ['recommend', 'hot', 'new']);
 
   const c = first.comments[0];
   assert.equal(c.id, '100');
@@ -369,9 +369,9 @@ runCase('网易云评论：真实 cursor 形态、热门/最新 offset 多页、
   assert.equal(c.likes, 3);
   assert.equal(c.replyTo.id, '99');
   assert.equal(c.replyTo.user.name, '用户99');
-  assert.equal('replyCount' in c, false, '不再返回宿主不使用的 replyCount');
-  assert.equal('location' in c, false, '不再返回宿主不使用的 location');
-  assert.equal('replies' in c, false, '不再返回嵌套 replies');
+  assert.equal(c.replyCount, 0);
+  assert.equal(c.location, '');
+  assert.equal('replies' in c, false);
 
   // 宿主只传 offset：热门第二页必须带上一页服务端 cursor，pageNo>1。
   calls.length = 0;
@@ -408,10 +408,10 @@ runCase('网易云评论：真实 cursor 形态、热门/最新 offset 多页、
   assert.equal(hotCursor.comments[0].id, '200');
   assert.equal(hotCursor.cursor, '3:normalHot#40');
 
-  // 推荐排序不再支持，回落热门 sortType=2。
+  // Recommend uses its own sort type.
   calls.length = 0;
   await netease.comments({ id: '1001', sort: 'recommend' });
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 2);
+  assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 99);
 
   // 最新第一页不带 cursor，返回时间戳 cursor。
   calls.length = 0;
@@ -581,6 +581,7 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () =
         return cgiOk(qqCommentData(range(1, 20).map((id) => qqComment(id))));
       }
       if (method === 'GetNewCommentList') return cgiOk(qqCommentData([qqComment(901)]));
+      if (method === 'GetRecCommentList') return cgiOk(qqCommentData([qqComment(902)]));
     }
     return cgiOk({});
   });
@@ -589,7 +590,7 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () =
   assert.equal(first.comments.length, 20);
   assert.equal(first.more, true);
   assert.equal(first.cursor, '1:seq20');
-  assert.deepEqual(first.sorts, ['hot', 'new']);
+  assert.deepEqual(first.sorts, ['recommend', 'hot', 'new']);
   let call = qqCalls('GetHotCommentList')[0];
   assert.equal(call.param.BizType, 1);
   assert.equal(call.param.BizId, '123456');
@@ -599,9 +600,9 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () =
   const c = first.comments[0];
   assert.equal(c.text, 'QQ评论1');
   assert.equal(c.user.name, 'QQ用户1');
-  assert.equal('replyCount' in c, false, '不再返回宿主不使用的 replyCount');
-  assert.equal('location' in c, false, '不再返回宿主不使用的 location');
-  assert.equal('replies' in c, false, '不再返回嵌套 replies');
+  assert.equal(c.replyCount, 2);
+  assert.equal(c.location, '上海');
+  assert.equal(c.replies[0].text, 'QQ楼中楼1');
 
   const second = await qq.comments({ id: '123456', sort: 'hot', cursor: first.cursor });
   assert.equal(second.comments.length, 5);
@@ -636,15 +637,15 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () =
   assert.equal(newest.comments[0].text, 'QQ评论901');
   assert.equal(qqCalls('GetNewCommentList')[0].param.SelfSeeEnable, 1);
 
-  // 推荐排序不再请求推荐接口，回落热门接口。
+  // Recommend must not reuse the hot cursor.
   calls.length = 0;
   const rec = await qq.comments({ id: '123456', sort: 'recommend' });
-  assert.equal(rec.comments[0].text, 'QQ评论1');
-  assert.equal(qqCalls('GetRecCommentList').length, 0);
-  assert.equal(qqCalls('GetHotCommentList').length, 1);
+  assert.equal(rec.comments[0].text, 'QQ评论902');
+  assert.equal(qqCalls('GetRecCommentList').length, 1);
+  assert.equal(qqCalls('GetHotCommentList').length, 0);
 });
 
-runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再导出', () => {
+runCase('评论/歌手/专辑 model 向后兼容字段；增强扩展接口可用', () => {
   const naive = neteaseModels.comment({
     commentId: 1,
     content: '普通评论',
@@ -652,8 +653,8 @@ runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再�
     time: 1000,
     likedCount: 9,
   });
-  assert.equal('replyCount' in naive, false);
-  assert.equal('location' in naive, false);
+  assert.equal(naive.replyCount, 0);
+  assert.equal(naive.location, '');
   assert.equal('replies' in naive, false);
   assert.equal(naive.text, '普通评论');
   const neteaseReply = neteaseModels.comment({
@@ -671,8 +672,8 @@ runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再�
   assert.equal(neteaseModels.album({ id: 2, name: 'B', description: '专辑简介' }).description, '专辑简介');
 
   const qqPlain = qqModels.comment({ CmId: '1', Content: '普通', Nick: '乙', PubTime: 100 });
-  assert.equal('replyCount' in qqPlain, false);
-  assert.equal('location' in qqPlain, false);
+  assert.equal(qqPlain.replyCount, 0);
+  assert.equal(qqPlain.location, '');
   assert.equal('replies' in qqPlain, false);
   const qqReply = qqModels.comment({
     CmId: '2', Content: '回复', Nick: '丙', ParentComment: { CmId: '1', Nick: '乙', Content: '普通' },
@@ -683,13 +684,7 @@ runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再�
   assert.equal(qqModels.album({ mid: 'm1', name: 'B', desc: '专辑简介' }).description, '专辑简介');
 
   for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
-    assert.equal(typeof root[name], 'undefined', `index.js 不应再导出 ${name}`);
-  }
-  for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
-    assert.equal(typeof netease[name], 'undefined', `netease api 不应再导出 ${name}`);
-  }
-  for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
-    assert.equal(typeof qq[name], 'undefined', `qq api 不应再导出 ${name}`);
+    for (const api of [root, netease, qq]) assert.equal(typeof api[name], 'function', name);
   }
 });
 

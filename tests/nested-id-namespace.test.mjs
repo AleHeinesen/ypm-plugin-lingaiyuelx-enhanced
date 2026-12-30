@@ -188,8 +188,8 @@ test('统一推断：inferProvider 与 target/eventTarget/downloadRequestTarget/
   settings['qq:quality'] = 'master';
   settings['netease:quality'] = 'standard';
   try {
-    assert.equal(streamCacheKey(mid, ''), mid + '|master', '裸 QQ MID 应使用 qq 音质设置');
-    assert.equal(streamCacheKey('qq:' + mid, ''), 'qq:' + mid + '|master');
+    assert.equal(streamCacheKey(mid, ''), mid + '|hires', '裸 QQ MID 应使用 qq 音质设置');
+    assert.equal(streamCacheKey('qq:' + mid, ''), 'qq:' + mid + '|hires');
     assert.equal(streamCacheKey('netease:' + mid, ''), 'netease:' + mid + '|standard');
     assert.equal(streamCacheKey(numeric, ''), numeric + '|auto_best', '纯数字裸 ID 不应被推断为 qq');
   } finally {

@@ -27,7 +27,7 @@ import { ensureConsoleRunning } from './shared/console-launcher.js';
 import { getHost } from './shared/host-context.js';
 
 const registry = { netease, qq };
-if (typeof host !== 'undefined') migrateLegacyCaches(host);
+migrateLegacyCaches(getHost());
 luoxue.kickAutoMaintenance();
 const LABEL = { netease: '网易云音乐', qq: 'QQ 音乐' };
 const PLATFORM_TAG = { netease: '网易云音乐', qq: 'QQ音乐' };
@@ -127,6 +127,7 @@ function readQuality(provider, explicit = '') {
 }
 
 function reportPlaybackOn() {
+  const host = getHost();
   try {
     if (typeof host.setting !== 'function') return true;
     const raw = host.setting('reportPlayback');
@@ -951,6 +952,7 @@ function legacyCatalogMatch(target, tracks) {
 }
 
 async function matchExternalTrackInProvider(provider, api, ext) {
+  const host = getHost();
   if (!ext || typeof ext !== 'object') return '';
   if (ext.source === 'multisource') {
     const parsed = decode(ext.id);
@@ -968,7 +970,7 @@ async function matchExternalTrackInProvider(provider, api, ext) {
       if (t?.id) pool.push(t);
     }
     if (!pool.length) continue;
-    const id = typeof host.matchTracks === 'function'
+    const id = typeof host?.matchTracks === 'function'
       ? host.matchTracks(ext, pool).find(row => row.write === true)?.id
       : legacyCatalogMatch(ext, pool);
     if (id && pool.some(t => String(t.id) === String(id))) return String(id);
@@ -1477,7 +1479,7 @@ async function tryAutoOfficial({ officialMatches, provider, id, quality, deadlin
   if (cached) {
     const cachedTry = await tryStreamAccounts(
       targetApi,
-      { id: cached.targetId, quality },
+      { id: cached.targetId, quality: readQuality(target, quality) },
       targetAccounts,
       reserve,
       cached.accountId,
@@ -1704,6 +1706,7 @@ export function shouldFallbackToLuoxue(err, options = {}) {
   const normalizedCode = rawCode.toLowerCase();
   const message = String((err && err.message) || err || '');
   if (normalizedCode === 'unsupported') return false;
+  if (options.provider === 'qq' && normalizedCode !== 'unavailable' && !err.qqProbeTimeout) return false;
   if (FALLBACK_NON_ELIGIBLE_CODES.has(normalizedCode)) return false;
   if (isCancellationError(err, rawCode, normalizedCode, message)) return false;
   if (FALLBACK_ELIGIBLE_CODES.has(normalizedCode)) return true;
@@ -1735,6 +1738,7 @@ function sleepStreamRetry(ms) {
 }
 
 export async function clearCache() {
+  const host = getHost();
   luoxue.cancelAutoMaintenance();
   clearDiagnosticBuffer();
   clearOfficialCache();
@@ -1758,7 +1762,7 @@ export async function streamSelected({ id, quality } = {}) {
   await announce();
 }
 
-export async function stream({ id: value, quality = '', reuse = false, silent = false } = {}) {
+export async function stream({ id: value, quality = '', reuse = false, silent = false, deferFailure = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
     const cached = recentStreamResult(key);
@@ -1766,7 +1770,7 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
   }
   // 预取与现场播放分开在途：live 请求不合并预取失败结果，且只有 live 才走现场重试
   const live = await streamNoticeLive(value, silent);
-  const flightKey = key + (silent ? '|silent' : '') + (live ? '|live' : '|prefetch');
+  const flightKey = key + (deferFailure ? '|defer' : '') + (silent ? '|silent' : '') + (live ? '|live' : '|prefetch');
   const running = inFlightStreams.get(flightKey);
   if (running) {
     const result = await running;
@@ -1775,7 +1779,7 @@ export async function stream({ id: value, quality = '', reuse = false, silent = 
   }
   const officialMatches = officialCache(activeAccountStamp());
   // The host may retry another tier before reporting the final error.
-  const notice = { trackId: value, silent, deferFailure: true };
+  const notice = { trackId: value, silent, deferFailure };
   let shared;
   shared = streamOnce({ id: value, quality, silent, live, notice, officialMatches }).then((result) => {
     rememberRecentStream(key, result, notice.announce);
@@ -1818,7 +1822,7 @@ async function streamOnce({ id: value, quality = '', silent = false, live = null
       if (auto?.result) return { ...auto.result, url: auto.result.url };
       const failure = auto?.unavailableError || auto?.error;
       if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
-      if (!shouldFallbackToLuoxue(failure)) throw failure;
+      if (!shouldFallbackToLuoxue(failure, { provider })) throw failure;
       return withBackup(failure);
     }
     const bridgeProvider = officialBridgeProvider();
@@ -1853,7 +1857,7 @@ async function streamOnce({ id: value, quality = '', silent = false, live = null
         const bridged = await tryBridge(deadline, fallbackTarget);
         if (bridged) return { ...bridged, url: bridged.url };
       }
-      if (!shouldFallbackToLuoxue(e)) throw e;
+      if (!shouldFallbackToLuoxue(e, { provider })) throw e;
 
       return withBackup(e);
     }

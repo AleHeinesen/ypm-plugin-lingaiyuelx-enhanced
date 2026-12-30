@@ -34,6 +34,7 @@ fakeMp3[0] = 0xff;
 fakeMp3[1] = 0xfb;
 fakeMp3[2] = 0xe0;
 fakeMp3[3] = 0x00;
+for (let pos = 1044; pos + 4 <= fakeMp3.length; pos += 1044) fakeMp3.copyWithin(pos, 0, 4);
 
 globalThis.fetch = async (url) => {
   if (String(url).startsWith('https://cdn.example/fast-320.mp3')) {

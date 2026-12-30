@@ -116,7 +116,8 @@ async function verifyQQAudio(url, format, controller, deadline, options = {}) {
   const timedOut = new Promise((resolve) => {
     timer = setTimeout(() => {
       controller.abort();
-      resolve({ kind: 'timeout' });
+      // Let abort-aware transports finish cleanup before reusing their slot.
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), 0);
     }, timeout);
   });
   const work = (async () => {

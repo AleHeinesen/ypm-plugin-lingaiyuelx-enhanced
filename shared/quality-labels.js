@@ -180,7 +180,7 @@ function groundedSourceType(actual, audioInfo) {
   const rate = Number(audioInfo?.sampleRate) || 0;
   const losslessTypes = ['flac', 'flac24bit', 'hires', 'master', 'jymaster'];
   if (bits > 0 && rate > 0 && losslessTypes.includes(type)) {
-    if (bits >= 24 && rate >= 176400) return 'master';
+    if (bits >= 24 && rate >= 176400 && (type === 'master' || type === 'jymaster')) return 'master';
     if (bits >= 24 && rate >= 48000) return 'hires';
     if (bits >= 24 && rate >= 44100) return 'flac24bit';
     return 'flac';

@@ -12,9 +12,6 @@ import * as accounts from '../../shared/accounts.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { getHost } from '../../shared/host-context.js';
 
-// 后台请求发现登录态失效时通知前台的记录：账号 id -> 已提示的 invalidAt。
-// 同一账号同一次失效只提示一次；重新登录/恢复后清掉，再次失效才会再提示。
-const invalidNotice = new Map();
 // 这些 signIn 错误来自切号竞态、未登录或扫码流程，并不代表当前凭据失效。
 const NON_EXPIRED_SIGN_IN = /已切换|登录状态已变化|请先登录|已取消|扫码登录超时|缺少音乐库授权/;
 
@@ -22,11 +19,6 @@ const NON_EXPIRED_SIGN_IN = /已切换|登录状态已变化|请先登录|已取
 export function isQQSignInExpired(error) {
   if (!error || error.code !== 'signIn') return false;
   return !NON_EXPIRED_SIGN_IN.test(String(error.message || ''));
-}
-
-function forgetQQInvalidNotice(id) {
-  if (id === undefined || id === null) invalidNotice.clear();
-  else invalidNotice.delete(String(id));
 }
 
 function toastQQSignInInvalid() {
@@ -56,11 +48,9 @@ export function markQQSignInInvalid(error) {
     accounts.upsert('qq', next, { keepActive: true });
   } catch (_) { /* 持久化失败仍尽量提示前台 */ }
   try { syncActiveQQSession(); } catch (_) { /* 旧会话槽同步失败不影响失效标记 */ }
-  const id = String(next.id);
-  if (invalidNotice.get(id) !== invalidAt) {
-    invalidNotice.set(id, invalidAt);
-    toastQQSignInInvalid();
-  }
+  // The persisted invalid flag above guards this transition even when a
+  // re-login and another expiry occur within the same millisecond.
+  toastQQSignInInvalid();
   return true;
 }
 
@@ -501,7 +491,6 @@ async function finish(credential, check) {
     invalid: false,
     invalidAt: 0,
   }, { keepActive: true });
-  forgetQQInvalidNotice(credential.uin);
   // 没有当前账号（首次登录或退出当前账号后新登录）时新账号自动成为当前
   if (!hadActive) accounts.setActive('qq', String(credential.uin));
   syncActiveQQSession();
@@ -548,7 +537,6 @@ export async function account() {
     if (target && (target.invalid || target.invalidAt)) {
       accounts.upsert('qq', { ...target, invalid: false, invalidAt: 0 }, { keepActive: true });
     }
-    if (target) forgetQQInvalidNotice(target.id);
   };
   try {
     const user = await verify(credential, check);
@@ -562,7 +550,6 @@ export async function account() {
         check();
         const fresh = credentialOf(data, credential.uin, credential.loginType, credential.euin);
         if (saved) accounts.upsert('qq', { ...saved, credential: fresh, invalid: false, invalidAt: 0 }, { keepActive: true });
-        if (saved) forgetQQInvalidNotice(saved.id);
         return await verify(fresh, check);
       } catch (error) { if (error.code !== 'signIn') throw error; }
     }
@@ -614,7 +601,6 @@ export async function verifyAccounts() {
     try {
       const user = await verify(saved.credential, () => {});
       accounts.upsert('qq', { ...saved, name: user.name || saved.name, imageUrl: user.imageUrl || saved.imageUrl || '', invalid: false, invalidAt: 0 }, { keepActive: true });
-      forgetQQInvalidNotice(saved.id);
     } catch (e) {
       if (e && e.code === 'signIn') {
         accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });

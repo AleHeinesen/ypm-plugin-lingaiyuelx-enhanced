@@ -93,6 +93,7 @@ function pruneNotices(now = noticeNow()) {
 }
 
 function cacheApi() {
+  const host = getHost();
   return typeof host !== 'undefined' && host && host.cache &&
     typeof host.cache.readText === 'function' && typeof host.cache.write === 'function'
     ? host.cache : null;

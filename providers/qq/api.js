@@ -2360,8 +2360,6 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
   let probeDeadline;
   for (const format of QQ_FORMATS) {
     if (!wanted.includes(format.level)) continue;
-    // master/atmos2 的官方地址文件名会被服务端重映射，不按 filename 强校验。
-    const mappedPath = format.level === 'master' || format.level === 'atmos2';
     if (probeDeadline != null && remainingMs(probeDeadline) === 0) break;
     if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
     const filename = format.code + tail + format.ext;
@@ -2377,7 +2375,7 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
       probeDeadline = Math.min(Number.isFinite(deadline) ? deadline : Infinity, Date.now() + QQ_PROBE_BUDGET_MS);
     }
     const expected = Number(song.interval) || 0;
-    const validate = mappedPath ? ({ info }) => {
+    const validate = format.ext === '.flac' ? ({ info }) => {
       if (!info || info.container !== 'flac' || !(info.sampleRate > 0)) return '无法识别的音频';
       if (expected > 10 && (!(info.duration > 0) || Math.abs(info.duration - expected) > Math.max(3, expected * 0.03))) {
         console.warn('[qq] 跳过时长不符的 ' + format.level + ' 音频：' + Number(info.duration || 0).toFixed(1) + 's / 期望 ' + expected + 's');
@@ -2385,7 +2383,7 @@ export async function stream({ id, quality, deadline, credential: suppliedCreden
       }
       return '';
     } : null;
-    const audio = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures, { mappedPath, validate, measured: true });
+    const audio = await probeQQAudio(data, item.purl, filename, format, probeDeadline, failures, { validate, measured: true });
     if (audio) {
       return {
         ...audio,

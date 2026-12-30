@@ -392,14 +392,14 @@ test('原生官方直连成功（off）：弹出一次官方提示，含平台+�
   assert.ok(notices[0].length <= 120);
 });
 
-test('原生官方直连成功：QQ master → 至臻母带 + 实测 192kHz/24bit，不漏平台代号', async () => {
+test('原生官方直连成功：QQ legacy master → Hi-Res + 实测 192kHz/24bit，不漏平台代号', async () => {
   resetState({ officialBridge: 'off', track: 'qq:2002' });
   audioSpec = { sampleRate: 192000, bitsPerSample: 24 };
   const hit = await stream({ id: 'qq:2002', quality: 'master' });
-  assert.equal(hit.url, 'https://isure.stream.qqmusic.qq.com/AI00media001.flac');
+  assert.equal(hit.url, 'https://isure.stream.qqmusic.qq.com/RS01media001.flac');
   const notices = await waitForOfficialToast();
   assert.equal(notices.length, 1);
-  assert.equal(notices[0], '来自官方音源·QQ音乐·愛月·至臻母带·192kHz/24bit');
+  assert.equal(notices[0], '来自官方音源·QQ音乐·愛月·Hi-Res·192kHz/24bit');
   assert.ok(notices[0].length <= 120);
 });
 
@@ -545,7 +545,7 @@ test('洛雪自定义音源命中提示带平台代号与实测 spec；16bit FLA
   assert.equal(hit.url, 'https://cdn.example.test/source.flac');
   let notices = await waitForLuoxueToast();
   assert.equal(notices.length, 1);
-  assert.equal(notices[0], '来自测试源:Master（QQ·至臻母带）·192kHz/24bit');
+  assert.equal(notices[0], '来自测试源:Hi-Res（QQ·Hi-Res）·192kHz/24bit');
   assert.ok(notices[0].length <= 120);
 
   resetState({ officialBridge: 'off', track: 'wy:3002' });
@@ -600,14 +600,14 @@ test('官方桥接缓存命中仍按当前设置传递 lossless，而不是默�
     }
     return baseFetch(url, init);
   };
-  const first = await stream({ id: 'netease:4201', quality: 'high' });
-  assert.match(first.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/AI00/);
+  const first = await stream({ id: 'netease:4201' });
+  assert.match(first.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/RS01/);
   assert.equal(vkeyFiles.length, 1);
-  assert.match(vkeyFiles[0], /^AI00/);
+  assert.match(vkeyFiles[0], /^RS01/);
   assert.equal(searchCount, 1);
-  const second = await stream({ id: 'netease:4201', quality: 'high' });
-  assert.match(second.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/AI00/);
+  const second = await stream({ id: 'netease:4201' });
+  assert.match(second.url, /^https:\/\/isure\.stream\.qqmusic\.qq\.com\/RS01/);
   assert.equal(vkeyFiles.length, 2);
-  assert.match(vkeyFiles[1], /^AI00/, '缓存命中时仍应使用 lossless 对应 AI00，而不是 high 的 M800');
+  assert.match(vkeyFiles[1], /^RS01/, '缓存命中时仍应使用 lossless 对应 RS01，而不是 high 的 M800');
   assert.equal(searchCount, 1, '第二次应命中官方桥接缓存，不再搜索');
 });
