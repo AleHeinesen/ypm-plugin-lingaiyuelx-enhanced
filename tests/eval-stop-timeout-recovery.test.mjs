@@ -293,6 +293,10 @@ test('UI 状态一致性：评测中/停止中不显示「请先选择评测歌�
   const runningAt = html.indexOf(runningBranch);
   const noTrackAt = html.indexOf(noTrackBranch);
   assert.ok(runningAt > 0 && noTrackAt > runningAt, 'running 分支必须先于无歌曲提示，避免二者并存');
-  assert.match(html, /if \(!data\.job \|\| data\.job\.status !== 'running'\) clearTimeout\(evalState\.pollTimer\);/,
-    '停止后应立即停止状态轮询');
+  assert.match(html, /function stopEvalPoll\(\) \{[\s\S]*?evalState\.pollGen\+\+;[\s\S]*?clearTimeout\(evalState\.pollTimer\);/,
+    '停止或切换任务时应递增轮询代次并停止状态轮询');
+  assert.match(html, /if \(!data\.job \|\| data\.job\.status !== 'running'\) stopEvalPoll\(\);/,
+    '取消返回非 running 时应立即停止轮询');
+  assert.match(html, /const gen = evalState\.pollGen;/, '轮询应绑定代次，避免晚到响应覆盖新任务');
+  assert.match(html, /单步硬超时约 30 秒/, '前端文案应与单步硬超时常量一致');
 });

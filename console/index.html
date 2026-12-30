@@ -2169,6 +2169,8 @@ const evalState = {
   renderRetryTimer: null,
   job: null,
   pollTimer: null,
+  pollGen: 0,
+  pollJobId: null,
   pollFailures: 0,
   starting: false,
   detail: null,
@@ -2734,7 +2736,7 @@ function renderEvalControls() {
     ).join('；') + '。';
   } else {
     estimate.textContent = '串行评测 ' + selectedSources.length + ' 个音源 × ' + qualities.length + ' 个档位，共 ' +
-      (selectedSources.length * qualities.length) + ' 步（' + qualities.map(lxQualityLabel).join(' / ') + '）。单步最长约 8 秒。' +
+      (selectedSources.length * qualities.length) + ' 步（' + qualities.map(lxQualityLabel).join(' / ') + '）。单步硬超时约 30 秒（含跨平台/慢源预算）。' +
       (limitedBackendSources.length
         ? ' 仅评测所选后端：' + limitedBackendSources.map((entry) => {
           const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
@@ -3393,7 +3395,7 @@ function renderEvaluationNow() {
   const platformName = job.platform === 'tx' ? 'QQ 音乐 · tx' : '网易云 · wy';
   let currentText = '';
   if (running) {
-    if (stopping) currentText = '正在等待当前请求结束，随后停止…';
+    if (stopping) currentText = '正在停止评测，当前步骤已中断…';
     else if (job.current) currentText = '正在评测 ' + job.current.source + ' · ' + lxQualityLabel(job.current.quality) + '（第 ' + job.current.index + '/' + job.current.total + ' 步）';
     else currentText = '正在准备下一步…';
   } else if (job.status === 'done') currentText = '全部步骤已完成，结果已保存。';
@@ -3473,17 +3475,31 @@ function applyEvaluationJob(job) {
   renderEvaluation();
 }
 
-function scheduleEvalPoll(id) {
+function stopEvalPoll() {
+  evalState.pollGen++;
   clearTimeout(evalState.pollTimer);
+  evalState.pollTimer = null;
+  evalState.pollJobId = null;
+}
+
+function scheduleEvalPoll(id) {
+  stopEvalPoll();
+  const gen = evalState.pollGen;
+  evalState.pollJobId = id;
   const tick = async () => {
+    if (gen !== evalState.pollGen) return;
     try {
       const job = await api('/api/evaluate/status?id=' + encodeURIComponent(id));
+      // 代次与任务 id 双重校验：旧任务的晚到响应不得覆盖新任务状态
+      if (gen !== evalState.pollGen || !job || (evalState.pollJobId && job.id !== evalState.pollJobId) ||
+          (evalState.job && evalState.job.id && job.id !== evalState.job.id)) return;
       evalState.pollFailures = 0;
       applyEvaluationJob(job);
       if (job.status === 'running') evalState.pollTimer = setTimeout(tick, 750);
       else if (job.status === 'done') toast(job.summary && job.summary.best ? '评测完成，已更新可用音源：最佳 ' + job.summary.best.source : '评测完成，已更新可用音源');
       else if (job.status === 'cancelled') toast(job.cancelReason || '评测已停止，已完成的部分结果保留');
     } catch (err) {
+      if (gen !== evalState.pollGen) return;
       evalState.pollFailures++;
       if (evalState.pollFailures >= 8) {
         toast('评测状态获取失败：' + (err && err.message ? err.message : String(err)));
@@ -3522,6 +3538,7 @@ async function startEvaluationJob() {
     }
     backends[entry.name] = [...sel.selected];
   }
+  stopEvalPoll();
   evalState.starting = true;
   renderEvalControls();
   try {
@@ -3552,8 +3569,8 @@ async function cancelEvaluationJob() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: job.id }),
     });
+    if (!data.job || data.job.status !== 'running') stopEvalPoll();
     if (data.job) applyEvaluationJob(data.job);
-    if (!data.job || data.job.status !== 'running') clearTimeout(evalState.pollTimer);
     toast(data.stopping ? '正在停止：当前请求结束后不会再继续' : '任务已停止');
   } catch (err) {
     toast('停止失败：' + (err && err.message ? err.message : String(err)));
@@ -3592,6 +3609,7 @@ function openEvaluateForSource(name) {
 
 async function initEvaluation() {
   renderEvalPlatform();
+  stopEvalPoll();
   renderEvalSelected();
   renderEvalSearchResults();
   renderEvalControls();
@@ -3605,7 +3623,7 @@ async function initEvaluation() {
   }
   try {
     const latest = await api('/api/evaluate/latest');
-    if (latest && latest.job && latest.job.id) {
+    if (latest && latest.job && latest.job.id && Array.isArray(latest.job.results) && Array.isArray(latest.job.qualities)) {
       applyEvaluationJob(latest.job);
       if (latest.job.status === 'running') scheduleEvalPoll(latest.job.id);
       return;
@@ -3613,10 +3631,11 @@ async function initEvaluation() {
   } catch (_) { /* 后台暂不可用时尝试本地缓存 */ }
   try {
     const cached = JSON.parse(localStorage.getItem('ypm-eval-last-job') || 'null');
-    if (cached && cached.id && cached.status && cached.status !== 'running') {
+    if (cached && cached.id && cached.status && cached.status !== 'running' && Array.isArray(cached.results) && Array.isArray(cached.qualities)) {
       applyEvaluationJob(cached);
       return;
     }
+    localStorage.removeItem('ypm-eval-last-job');
   } catch (_) { /* 忽略损坏的本地缓存 */ }
   renderEvaluation();
 }
