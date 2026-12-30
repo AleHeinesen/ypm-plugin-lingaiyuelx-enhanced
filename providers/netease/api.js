@@ -1904,7 +1904,7 @@ async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "
   const j = await api("/api/v2/resource/comments", params);
   const data = j.data || {};
   const list = Array.isArray(data.comments) ? data.comments : [];
-  const total = Number(data.totalCount) || 0;
+  const total = data.totalCount ?? undefined;
   const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
   const more = Boolean(data.hasMore) && list.length > 0;
   return {
