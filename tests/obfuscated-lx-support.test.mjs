@@ -6,6 +6,11 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { setUrlDnsResolverForTest, resetUrlDnsResolverForTest } from '../shared/url-safety.js';
+
+setUrlDnsResolverForTest(async () => ['93.184.216.34']);
+after(resetUrlDnsResolverForTest);
+
 const storage = new Map();
 const files = new Map();
 let fetchImpl = async () => { throw new Error('未预期的 fetch'); };

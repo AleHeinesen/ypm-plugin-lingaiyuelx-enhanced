@@ -107,7 +107,7 @@ test('buildTerminalLogCommand 与纯函数在 Windows/Linux/macOS 下生成同�
   // Windows 路径含 PowerShell 元字符：单引号字面量，$() / %VAR% / & / 反引号 / 引号均按字面量传入。
   const marker = path.join(tmpdir(), 'ypm-ps-inject-' + process.pid + '.txt');
   try { rmSync(marker, { force: true }); } catch (_) { /* ignore */ }
-  const markerPs = marker.replace(/'/g, "''");
+  const markerPs = path.win32.normalize(marker).replace(/'/g, "''");
   const winDir = 'C:\\tmp\\it\'s "quoted" $([System.IO.File]::WriteAllText(\'' + markerPs + '\',\'pwned\')) %FOO% & calc `tick\\data dir';
   stubHost.platform = 'win32';
   stubHost.dataDir = winDir;
@@ -335,7 +335,9 @@ test('控制台 /api/debug/logs 无可用终端时返回与右键菜单一致的
 
   stubHost.platform = process.platform;
   stubHost.dataDir = dataDir;
+  stubHost.cache = stubHost.files;
   const expected = terminalCommand.buildTerminalLogCommand();
+  delete stubHost.cache;
   assert.equal(expected.ok, true);
 
   const env = { ...process.env, PORT: String(port) };
@@ -415,7 +417,7 @@ test('控制台与右键共用终端命令，前端保留复制兜底且 9 个 l
   assert.match(serverSrc, /import \{ launchTerminalPlan, planTerminalWindow \} from '\.\/logcmd\.mjs';/);
   assert.match(serverSrc, /const terminal = buildTerminalLogCommand\(\);/);
   assert.match(serverSrc, /argv: terminal\.argv/);
-  assert.match(serverSrc, /await launchTerminalPlan\(plan, \{ cwd: tmpdir\(\) \}\)/);
+  assert.match(serverSrc, /await launchTerminalPlan\(plan, \{ cwd: ensurePluginTmpDir\(\) \}\)/);
   assert.match(serverSrc, /command: terminal\.command/);
   assert.doesNotMatch(serverSrc, /logtail|LOGTAIL_SCRIPT|manualCommand|HOST_LOG_FILE|node:child_process|\bspawn\(/);
   assert.equal(existsSync(path.join(ROOT, 'console', 'logtail.mjs')), false, '旧 logtail.mjs 应已删除');

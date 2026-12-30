@@ -19,7 +19,7 @@ import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText, redactLog } from '../shared/error-text.js';
 import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
 import { createDownloadManager, validateDownloadDirInput, ensureDownloadDir } from './download-manager.mjs';
-import { redactSensitiveText } from './probe-log.mjs';
+import { createProbeLogWriter, redactSensitiveText } from './probe-log.mjs';
 import { buildTerminalLogCommand } from '../shared/terminal-command.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -131,8 +131,10 @@ const evaluationTracks = new Map();
 const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
 const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
+const customProbeLog = process.env.YPM_PROBE_LOG ? createProbeLogWriter(process.env.YPM_PROBE_LOG) : null;
 let logCache;
 function appendProbeLine(line) {
+  if (customProbeLog) return customProbeLog(line + '\n');
   try { logCache?.appendLog('probe', line + '\n'); } catch (_) { /* Diagnostics must not interrupt a request. */ }
 }
 // Clean up legacy /tmp/ypm-probe.log once now that probe logs live under plugin-data/<id>/cache/logs/.
