@@ -17,10 +17,13 @@ const hosts = ['aqqmusic.tc.qq.com', 'sjy6.stream.qqmusic.qq.com', 'isure.stream
 const backup = 'https://backup.example/fixture.mp3';
 const calls = [];
 let bases, respond, vkeyError;
-function audio() {
+function mp3Bytes() {
   const bytes = new Uint8Array(2048);
-  bytes.set([0xff, 0xfb, 0x90, 0x00]);
-  return new Response(bytes, { status: 206, headers: {
+  for (let pos = 0; pos + 4 <= bytes.length; pos += 417) bytes.set([0xff, 0xfb, 0x90, 0x00], pos);
+  return bytes;
+}
+function audio() {
+  return new Response(mp3Bytes(), { status: 206, headers: {
     'content-type': 'audio/mpeg', 'content-range': 'bytes 0-2047/3200128',
   } });
 }
@@ -170,7 +173,7 @@ test('partial ID3 metadata and a FLAC header are valid only for the requested fo
   assert.equal((await play()).type, 'mp3');
   bytes.fill(0);
   bytes.set([102, 76, 97, 67, 0, 0, 0, 34]);
-  bytes.set([0x0a, 0xc4, 0x40], 18);
+  new DataView(bytes.buffer).setBigUint64(18, (44100n << 44n) | (1n << 41n) | (15n << 36n) | 8820000n);
   assert.equal((await play({ quality: 'lossless' })).type, 'flac');
   await assert.rejects(play(), { message: /格式|内容/ });
 });
@@ -224,6 +227,7 @@ test('a malformed CDN list is not silently replaced with a different host', asyn
 test('QQ forwards the winning file size and FLAC resolution from the existing range probe', async () => {
   const bytes = new Uint8Array(2048);
   bytes.set([102, 76, 97, 67, 0, 0, 0, 34]);
+  songCache.get(id).interval = 244;
   const info = (48000n << 44n) | (1n << 41n) | (23n << 36n) | 11710800n;
   new DataView(bytes.buffer).setBigUint64(18, info);
   respond = () => new Response(bytes, { status: 206, headers: {
@@ -240,7 +244,7 @@ test('QQ forwards the winning file size and FLAC resolution from the existing ra
 
 test('a partial response never supplies the slice length as the full size', async () => {
   for (const header of ['', 'bytes 0-2047/*', 'bytes 0-2047/18', 'bytes 0-4095/51905883', 'bytes 0-2047/9007199254740992']) {
-    respond = () => new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, ...new Uint8Array(2044)]), {
+    respond = () => new Response(mp3Bytes(), {
       status: 206, headers: { 'content-range': header, 'content-length': '2048' },
     });
     const result = await play();
@@ -251,10 +255,34 @@ test('a partial response never supplies the slice length as the full size', asyn
 });
 
 test('a complete response uses the full Content-Length', async () => {
-  respond = () => new Response(new Uint8Array([0xff, 0xfb, 0x90, 0x00, ...new Uint8Array(2044)]), {
+  respond = () => new Response(mp3Bytes(), {
     status: 200, headers: { 'content-length': '2048' },
   });
   const result = await play();
   assert.equal(result.size, 2048);
   assert.equal(result.sizeVerified, true);
+});
+
+test('a failed backup does not blame membership or expose provider errors', async () => {
+  files.set('luoxue/scripts.json', JSON.stringify({ order: ['Offline'], scripts: [{
+    name: 'Offline', importedAt: 1, enabled: true,
+    source: `// @name Offline
+      lx.on(lx.EVENT_NAMES.request, () => { throw new Error('private-value'); });
+      lx.send(lx.EVENT_NAMES.inited, { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });`,
+  }] }));
+  settings.set('fallback', 'true');
+  vkeyError = Object.assign(new Error('denied'), { code: 'unavailable' });
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, init) => new URL(url).hostname === 'u.y.qq.com'
+    ? Response.json({ req_0: { data: { midurlinfo: [{ purl: '', result: 1 }] } } })
+    : original(url, init);
+  try {
+    settings.set('fallback', 'false');
+    await assert.rejects(fromPlugin(), { code: 'unavailable' });
+    settings.set('fallback', 'true');
+    for (const mode of ['off', 'auto']) {
+      settings.set('officialBridge', mode);
+      await assert.rejects(fromPlugin(), e => e.code === 'failed' && e.retryable && /备用/.test(e.message) && !/private-value|会员/.test(e.message));
+    }
+  } finally { globalThis.fetch = original; }
 });

@@ -1,5 +1,6 @@
 {
   "未能确认歌单更新，请刷新后查看": "Playlist update unconfirmed. Refresh to check it.",
+  "当前音质未能取得完整音频，备用音源也未成功。请稍后重试或切换音质。": "Full audio was unavailable at this quality, including from backup sources. Try again later or change the quality.",
   "音源来源": "Source selection",
   "自动": "Auto",
   "手动": "Manual",
@@ -25,8 +26,6 @@
   "QQ音乐音频验证超时，请稍后重试": "The QQ Music audio check timed out. Try again later.",
   "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music returned an invalid audio format. Try again later.",
   "QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试": "QQ Music returned an unsupported audio URL. Update the plugin or try again later",
-  "QQ音乐音频验证超时，请稍后重试": "The QQ Music audio check timed out. Try again later.",
-  "QQ音乐返回的音频格式异常，请稍后重试": "QQ Music returned an invalid audio format. Try again later.",
   "上一页": "Previous page",
   "下一页": "Next page",
   "不支持的操作": "Unsupported action",

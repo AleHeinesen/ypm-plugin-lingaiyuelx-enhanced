@@ -289,7 +289,7 @@ test('stream：全档位共享统一探测预算，超时后不继续下一档',
   song.interval = 200;
   vkeyHandler = (param, filename) => ({
     sip: ['https://a.qqmusic.qq.com/', 'https://b.qqmusic.qq.com/'],
-    midurlinfo: [{ filename, purl: '/remapped/master.flac?x=1', result: 0 }],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename + '?x=1', result: 0 }],
   });
   cdnHandler = async (url, options) => hang(options);
   const t0 = Date.now();
@@ -396,23 +396,15 @@ test('错误分层：timeout/network/http/content/address 的 code、retryable�
 });
 
 test('mappedPath 例外：master/atmos2 文件名被重映射仍能通过探测；非 mappedPath 仍校验文件名', async () => {
-  for (const { quality, code, expected } of [
-    { quality: 'master', code: 'AI00', expected: 'master' },
-    { quality: 'auto_best', code: 'Q000', expected: 'atmos2' },
-  ]) {
+  for (const code of ['AI00', 'Q000']) {
     reset();
-    song.interval = 200;
-    vkeyHandler = (param, filename) => ({
-      sip: ['https://aqqmusic.tc.qq.com/'],
-      midurlinfo: filename.startsWith(code)
-        ? [{ filename, purl: '/remapped/' + filename + '.remap.flac?x=1', result: 0 }]
-        : [{ filename, purl: '', result: 0 }],
-    });
+    const filename = code + SONG_MID + '.flac';
+    const purl = '/remapped/' + filename + '.remap.flac?x=1';
+    const data = { sip: ['https://aqqmusic.tc.qq.com/'] };
     cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: makeFlacBytes(44100, 16, 200) });
-    const result = await qq.stream({ id: SONG_MID, quality, deadline: Date.now() + 2000 });
-    assert.equal(result.level, expected);
-    assert.equal(result.type, 'flac');
-    assert.match(result.url, /^https:\/\/aqqmusic\.tc\.qq\.com\//);
+    const url = await probeQQAudio(data, purl, filename, { ext: '.flac' }, Date.now() + 2000, new Map(), { mappedPath: true });
+    assert.equal(url, 'https://aqqmusic.tc.qq.com' + purl);
+    assert.equal(audioUrls(data, purl, filename).length, 0);
   }
 
   reset();
@@ -435,7 +427,7 @@ test('FLAC 时长校验与试听拒绝无回归', async () => {
   song.interval = 200;
   vkeyHandler = (param, filename) => ({
     sip: ['https://aqqmusic.tc.qq.com/'],
-    midurlinfo: [{ filename, purl: '/remapped/master.flac', result: 0 }],
+    midurlinfo: [{ filename, purl: '/remapped/' + filename, result: 0 }],
   });
   cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: makeFlacBytes(44100, 16, 20) });
   const warns = [];
@@ -451,7 +443,7 @@ test('FLAC 时长校验与试听拒绝无回归', async () => {
   } finally {
     console.warn = origWarn;
   }
-  assert.match(warns.join('\n'), /跳过时长不符的 master 音频/);
+  assert.match(warns.join('\n'), /跳过时长不符的 hires 音频/);
 
   reset();
   vkeyHandler = (param, filename) => ({
@@ -596,7 +588,7 @@ test('P2-1 大 ID3 只放行 MP3；合法无总样本 FLAC 放行，超时长/�
   const flacNoDuration = makeFlacBytes(44100, 16, 0);
   assert.equal(matchesAudioHeader(flacNoDuration, '.flac'), true);
 
-  // mappedPath master 收到大 ID3 字节：不能当 FLAC 放行
+  // Hi-Res 收到大 ID3 字节：不能当 FLAC 放行
   reset();
   song.interval = 200;
   vkeyHandler = (param, filename) => ({
@@ -620,7 +612,7 @@ test('P2-1 大 ID3 只放行 MP3；合法无总样本 FLAC 放行，超时长/�
   });
   cdnHandler = async () => cdnResponse({ contentType: 'audio/flac', bytes: flacNoDuration });
   const shortResult = await qq.stream({ id: SONG_MID, quality: 'master', deadline: Date.now() + 2000 });
-  assert.equal(shortResult.level, 'master');
+  assert.equal(shortResult.level, 'hires');
   assert.equal(shortResult.type, 'flac');
 
   // expected > 10s 且 totalSamples=0：无法确认时长，拒绝

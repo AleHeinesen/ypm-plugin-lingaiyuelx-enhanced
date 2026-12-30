@@ -4870,7 +4870,7 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
 
 async function notifyResolutionFailure(notice, reason) {
   try {
-    if (notice && notice.silent) return;
+    if (notice?.silent || notice?.deferFailure) return;
     if (!noticeToastsEnabled()) return;
     if (!(await noticeIsLive(notice))) return;
     const detail = clipToastText(cleanErrorText(reason) || t('未知错误'), 52) || t('未知错误');
@@ -5867,6 +5867,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (remaining < 1000) return { status: 'budget' };
     tried.add(sig);
     attempted++;
+    if (notice) notice.backupAttempted = true;
     const startedAt = Date.now();
     const elapsedMs = () => (Date.now() - startedAt) + 'ms';
     const reqLabel = qualityLabel(targetQuality);
@@ -7193,7 +7194,7 @@ async function deliverResolveOutcome(flight, outcome) {
     const hit = outcome.hit;
     const chosen = active.find((caller) => caller.liveContext && !(caller.notice && caller.notice.silent)) ||
       active.find((caller) => !(caller.notice && caller.notice.silent)) || active[0];
-    if (!chosen || (chosen.notice && chosen.notice.silent)) return;
+    if (!chosen) return;
     try {
       await notifySourceHit(hit.from, hit.sourcePlatform || hit.source || '', chosen.notice, {
         actual: hit.type,
@@ -7397,7 +7398,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
       // 每个调用者仍由 awaitResolveFlight 按自己的 deadline/signal 独立返回。
       const hit = await resolveFromScripts({
         scripts, source, quality, mode, musicInfo,
-        notice: null,
+        notice: flight,
         officialError,
         startedAt,
         deadline: sharedDeadline,
