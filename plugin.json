@@ -1,7 +1,7 @@
 {
   "id": "multisource",
   "name": "小林的音源扩展",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "author": "Linmord",
   "repository": "https://github.com/AleHeinesen/ypm-plugin-lingaiyuelx-enhanced",
   "minAppVersion": "3.2.0",
@@ -11,10 +11,31 @@
   "playback": "stream",
   "acceptExternalTracks": true,
   "qualities": [
-    { "id": "standard", "label": "标准 128k", "shortLabel": "标准", "description": "128 kbps MP3" },
-    { "id": "high", "label": "极高 320k", "shortLabel": "320k", "description": "320 kbps MP3", "default": true },
-    { "id": "lossless", "label": "无损 FLAC", "shortLabel": "无损", "description": "16-bit FLAC" },
-    { "id": "hires", "label": "Hi-Res 无损", "shortLabel": "Hi-Res", "description": "24-bit 高解析度无损" }
+    {
+      "id": "standard",
+      "label": "标准 128k",
+      "shortLabel": "标准",
+      "description": "128 kbps MP3"
+    },
+    {
+      "id": "high",
+      "label": "极高 320k",
+      "shortLabel": "320k",
+      "description": "320 kbps MP3",
+      "default": true
+    },
+    {
+      "id": "lossless",
+      "label": "无损 FLAC",
+      "shortLabel": "无损",
+      "description": "16-bit FLAC"
+    },
+    {
+      "id": "hires",
+      "label": "Hi-Res 无损",
+      "shortLabel": "Hi-Res",
+      "description": "24-bit 高解析度无损"
+    }
   ],
   "permissions": {
     "network": [
