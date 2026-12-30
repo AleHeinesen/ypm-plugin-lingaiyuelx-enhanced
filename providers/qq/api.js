@@ -1599,7 +1599,7 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
   const last = rows[rows.length - 1];
   const nextSeq = last ? String(last.SeqNo || last.CmId || '') : '';
   if (nextSeq) cache.cursors.set(page + 1, nextSeq);
-  const total = Math.max(0, Number(data?.TotalCmNum ?? data?.CommentList?.Total ?? 0) || 0);
+  const total = data?.TotalCmNum ?? data?.CommentList?.Total ?? undefined;
   const hasMoreField = data?.CommentList?.HasMore;
   const more = rows.length > 0 && (hasMoreField !== undefined && hasMoreField !== null
     ? Number(hasMoreField) === 1

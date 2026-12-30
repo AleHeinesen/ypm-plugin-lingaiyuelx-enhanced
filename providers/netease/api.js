@@ -2239,7 +2239,7 @@ async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, of
   }
   const data = j?.data || {};
   const list = Array.isArray(data.comments) ? data.comments : [];
-  const total = Math.max(0, Number(data.totalCount) || Math.max(0, Number(totalHint) || 0));
+  const total = data.totalCount ?? undefined;
   const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
   const hasMore = data.hasMore != null
     ? boolField(data.hasMore)
