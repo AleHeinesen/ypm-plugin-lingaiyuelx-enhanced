@@ -2719,7 +2719,11 @@ function renderEvalControls() {
     const conflict = evalBackendSelectionConflict(entry, sel, evalState.platform);
     return conflict ? { entry, conflict } : null;
   }).filter(Boolean);
-  if (!evalState.selectedTrack) estimate.textContent = '请先选择评测歌曲。';
+  // 评测中/停止中不再提示「请先选择评测歌曲」，避免与「停止评测 / 评测中…」自相矛盾
+  if (running) estimate.textContent = evalState.job && evalState.job.cancelRequested
+    ? '正在停止评测，当前步骤中断后即结束。'
+    : '评测进行中：可随时点「停止评测」立即中断当前步骤。';
+  else if (!evalState.selectedTrack) estimate.textContent = '请先选择评测歌曲。';
   else if (!qualities.length) estimate.textContent = '请至少选择一个音质档位。';
   else if (!selectedSources.length) estimate.textContent = '请至少选择一个评测音源。';
   else if (emptyBackendSources.length) estimate.textContent = '动态多后端音源未选择任何后端：' + emptyBackendSources.map((entry) => entry.name).join('、') + '，请至少选择一个后端。';
@@ -3393,7 +3397,7 @@ function renderEvaluationNow() {
     else if (job.current) currentText = '正在评测 ' + job.current.source + ' · ' + lxQualityLabel(job.current.quality) + '（第 ' + job.current.index + '/' + job.current.total + ' 步）';
     else currentText = '正在准备下一步…';
   } else if (job.status === 'done') currentText = '全部步骤已完成，结果已保存。';
-  else if (job.status === 'cancelled') currentText = '任务已停止，已完成的部分结果保留在下方。';
+  else if (job.status === 'cancelled') currentText = job.cancelReason || '任务已停止，已完成的部分结果保留在下方。';
   else currentText = job.error || '评测失败';
   const track = job.track || {};
   progressBox.innerHTML = '<div class="progress-box"><div class="progress-head"><div class="progress-title">' + ico('music') +
@@ -3478,6 +3482,7 @@ function scheduleEvalPoll(id) {
       applyEvaluationJob(job);
       if (job.status === 'running') evalState.pollTimer = setTimeout(tick, 750);
       else if (job.status === 'done') toast(job.summary && job.summary.best ? '评测完成，已更新可用音源：最佳 ' + job.summary.best.source : '评测完成，已更新可用音源');
+      else if (job.status === 'cancelled') toast(job.cancelReason || '评测已停止，已完成的部分结果保留');
     } catch (err) {
       evalState.pollFailures++;
       if (evalState.pollFailures >= 8) {
@@ -3548,6 +3553,7 @@ async function cancelEvaluationJob() {
       body: JSON.stringify({ id: job.id }),
     });
     if (data.job) applyEvaluationJob(data.job);
+    if (!data.job || data.job.status !== 'running') clearTimeout(evalState.pollTimer);
     toast(data.stopping ? '正在停止：当前请求结束后不会再继续' : '任务已停止');
   } catch (err) {
     toast('停止失败：' + (err && err.message ? err.message : String(err)));
