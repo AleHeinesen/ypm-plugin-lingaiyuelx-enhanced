@@ -345,6 +345,84 @@ const neteaseCommentRoute = (call) => {
   return { code: 400, message: '参数错误' };
 };
 
+runCase("NetEase keeps comments, previews and quotes in the requested thread across sorts and pages", async () => {
+  const plugin = root;
+  for (const [method, threadId, other] of [
+    ["comments", "R_SO_4_42", "R_AL_3_42"],
+    ["albumComments", "R_AL_3_42", "R_SO_4_42"],
+  ]) {
+    for (const sort of ["recommend", "hot", "new"]) {
+      const foreign = { commentId: 91, threadId: "R_SO_4_123", content: "foreign" };
+      reset(({ data }) => {
+        assert.equal(data.threadId, threadId);
+        if (data.pageNo === 1) return { code: 200, data: {
+          comments: [
+            foreign,
+            { ...foreign, threadId: other },
+            { commentId: 10, threadId, content: "local", beReplied: [foreign],
+              showFloorComment: { comments: [foreign, { commentId: 11, content: "preview" }] } },
+            { commentId: 12, content: "legacy", beReplied: [{ content: "quote" }] },
+          ],
+          totalCount: 120, hasMore: true, cursor: "next",
+        } };
+        assert.equal(data.cursor, "next");
+        return { code: 200, data: {
+          comments: [foreign, { commentId: 20, threadId, content: "second" }], hasMore: false,
+        } };
+      });
+      const first = await plugin[method]({ id: "netease:42", sort });
+      assert.deepEqual(Array.from(first.comments, c => c.id), ["10", "12"]);
+      assert.equal(first.total, 120);
+      assert.equal(first.comments[0].replyTo, undefined);
+      assert.deepEqual(Array.from(first.comments[0].replies, c => c.id), ["11"]);
+      assert.equal(first.comments[1].replyTo.text, "quote");
+      const next = await plugin[method]({ id: "netease:42", sort, offset: 2, cursor: first.cursor });
+      assert.deepEqual(Array.from(next.comments, c => c.id), ["20"]);
+      assert.equal(next.more, false);
+    }
+  }
+});
+
+runCase("NetEase skips a foreign-only page without looping on a repeated cursor", async () => {
+  const plugin = root;
+  let requests = 0;
+  reset(({ data }) => {
+    requests++;
+    assert.ok(requests <= 3);
+    const threadId = data.pageNo === 2 ? data.threadId : "R_SO_4_123";
+    return { code: 200, data: {
+      comments: [{ threadId, commentId: data.pageNo }], totalCount: 90,
+      hasMore: true, cursor: data.pageNo === 1 ? "c1" : "c2",
+    } };
+  });
+  const first = await plugin.comments({ id: "netease:42", sort: "recommend" });
+  assert.deepEqual(Array.from(first.comments, c => c.id), ["2"]);
+  assert.equal(first.cursor, "3:c2");
+  const last = await plugin.comments({ id: "netease:42", sort: "recommend", offset: 1, cursor: first.cursor });
+  assert.equal(last.comments.length, 0);
+  assert.equal(last.more, false);
+  assert.equal(requests, 3);
+});
+
+runCase("NetEase floor replies belong to the requested song or album and parent", async () => {
+  const plugin = root;
+  for (const [method, threadId] of [["commentReplies", "R_SO_4_42"], ["albumCommentReplies", "R_AL_3_42"]]) {
+    reset(({ data, path }) => {
+      assert.equal(path, "/api/resource/comment/floor/get");
+      assert.equal(data.threadId, threadId);
+      assert.equal(String(data.parentCommentId), "10");
+      return { code: 200, data: { comments: [
+        { commentId: 12, threadId: "R_SO_4_333", parentCommentId: 10 },
+        { commentId: 13, threadId, parentCommentId: 90 },
+        { commentId: 14, parentCommentId: 10 },
+        { commentId: 15, threadId },
+      ] } };
+    });
+    const result = await plugin[method]({ id: "netease:42", commentId: "10" });
+    assert.deepEqual(Array.from(result.comments, c => c.id), ["14", "15"]);
+  }
+});
+
 runCase('网易云评论：真实 cursor 形态、热门/最新 offset 多页、cursor 兼容与字段', async () => {
   reset(neteaseCommentRoute);
 
@@ -566,6 +644,37 @@ const qqCommentData = (rows, extra = {}) => ({
   CommentList: { Comments: rows, HasMore: 1, Total: 45 },
   TotalCmNum: 45,
   ...extra,
+});
+
+runCase('identical numeric QQ and NetEase IDs stay separate for songs, albums and replies', async () => {
+  reset(call => {
+    if (call.channel === 'netease') {
+      return { code: 200, data: { comments: [neteaseComment(7, { threadId: call.data.threadId })] } };
+    }
+    return cgiOk(qqCommentData([qqComment(7, { SongId: 0, AlbumId: 0 })]));
+  });
+  for (const [list, floor, type, thread] of [
+    ['comments', 'commentReplies', 1, 'R_SO_4_42'],
+    ['albumComments', 'albumCommentReplies', 2, 'R_AL_3_42'],
+  ]) {
+    for (const [sort, method] of [['recommend', 'GetRecCommentList'], ['hot', 'GetHotCommentList'], ['new', 'GetNewCommentList']]) {
+      const ne = await root[list]({ id: 'netease:42', sort });
+      assert.equal(ne.comments[0].text, '评论7');
+      assert.equal(calls.at(-1).data.threadId, thread);
+      const page = await root[list]({ id: 'qq:42', sort });
+      assert.equal(page.comments[0].text, 'QQ评论7');
+      assert.equal(calls.at(-1).method, method);
+      assert.equal(calls.at(-1).param.BizType, type);
+      assert.equal(calls.at(-1).param.BizId, '42');
+      await root[list]({ id: 'qq:42', sort, cursor: page.cursor, offset: 1 });
+      assert.equal(calls.at(-1).param.LastCommentSeqNo, 'seq7');
+    }
+    await root[floor]({ id: 'qq:42', commentId: '7' });
+    assert.equal(calls.at(-1).method, 'GetReplyCommentList');
+    assert.equal(calls.at(-1).param.BizType, type);
+    assert.equal(calls.at(-1).param.BizId, '42');
+    assert.equal(calls.at(-1).param.RootCmId, '7');
+  }
 });
 
 runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () => {

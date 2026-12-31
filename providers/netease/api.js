@@ -2219,7 +2219,7 @@ function emptyCommentPage(total = 0) {
   return { comments: [], total: Math.max(0, Number(total) || 0), more: false, cursor: "", sorts: ["recommend", "hot", "new"] };
 }
 
-async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, offset, totalHint = 0 } = {}) {
+async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, offset, totalHint = 0 } = {}, skips = 0) {
   const page = Math.max(1, Number(pageNo) || 1);
   const cursorText = String(serverCursor || "");
   // 第 2 页起服务端只认 cursor（缺了会返回 400 参数错误），没有 cursor 直接按失效处理。
@@ -2245,8 +2245,15 @@ async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, of
   const hasMore = data.hasMore != null
     ? boolField(data.hasMore)
     : (total > 0 ? total > offsetOf(offset) + list.length : list.length >= COMMENT_PAGE);
-  const more = Boolean(hasMore) && list.length > 0 && Boolean(nextServer);
-  const comments = list.map(model.comment);
+  const comments = model.threadComments(list, threadId);
+  const advance = hasMore && list.length > 0 && nextServer;
+  // Advance the server page, but not the visible offset, past foreign-only rows.
+  if (!comments.length && advance && nextServer !== cursorText && skips < 2) {
+    return requestCommentPage(threadId, sortType, {
+      pageNo: page + 1, serverCursor: nextServer, offset, totalHint: total ?? totalHint,
+    }, skips + 1);
+  }
+  const more = Boolean(advance && comments.length);
   return {
     result: {
       comments,
@@ -2255,6 +2262,7 @@ async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, of
       cursor: more ? encodeCommentCursor(page + 1, nextServer) : "",
       sorts: ["recommend", "hot", "new"],
     },
+    nextPage: page + 1,
     nextServer: more ? nextServer : "",
     count: comments.length,
     total,
@@ -2262,11 +2270,11 @@ async function requestCommentPage(threadId, sortType, { pageNo, serverCursor, of
   };
 }
 
-function rememberCommentPage(chain, offset, pageNo, response) {
+function rememberCommentPage(chain, offset, response) {
   if (response.total > 0 || response.count > 0) chain.total = response.total || chain.total;
   if (response.more && response.nextServer) {
     chain.offsets.set(offset + response.count, {
-      pageNo: Math.max(2, pageNo + 1),
+      pageNo: response.nextPage,
       cursor: response.nextServer,
     });
   }
@@ -2283,15 +2291,15 @@ async function replayCommentPage(threadId, sortType, key, targetOffset) {
     response = await requestCommentPage(threadId, sortType, { pageNo, serverCursor, offset, totalHint });
     if (response.count > 0) totalHint = response.total || totalHint;
     chain.total = totalHint || chain.total;
-    rememberCommentPage(chain, offset, pageNo, response);
+    rememberCommentPage(chain, offset, response);
     if (response.count === 0) return emptyCommentPage(chain.total);
     const nextOffset = offset + response.count;
     if (nextOffset === targetOffset) {
       if (!response.more || !response.nextServer) return emptyCommentPage(chain.total);
       const target = await requestCommentPage(threadId, sortType, {
-        pageNo: Math.max(2, pageNo + 1), serverCursor: response.nextServer, offset: nextOffset, totalHint,
+        pageNo: response.nextPage, serverCursor: response.nextServer, offset: nextOffset, totalHint,
       });
-      rememberCommentPage(chain, nextOffset, Math.max(2, pageNo + 1), target);
+      rememberCommentPage(chain, nextOffset, target);
       return target.result;
     }
     if (nextOffset > targetOffset) {
@@ -2300,7 +2308,7 @@ async function replayCommentPage(threadId, sortType, key, targetOffset) {
     }
     if (!response.more || !response.nextServer) return emptyCommentPage(chain.total);
     offset = nextOffset;
-    pageNo = Math.max(2, pageNo + 1);
+    pageNo = response.nextPage;
     serverCursor = response.nextServer;
   }
   return emptyCommentPage(chain.total);
@@ -2327,14 +2335,14 @@ async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "
       pageNo, serverCursor: decoded.serverCursor, offset: targetOffset, totalHint: chain.total,
     });
     const pageOffset = targetOffset > 0 ? targetOffset : (pageNo > 1 ? (pageNo - 1) * COMMENT_PAGE : 0);
-    rememberCommentPage(chain, pageOffset, pageNo, response);
+    rememberCommentPage(chain, pageOffset, response);
     return response.result;
   }
   if (targetOffset === 0) {
     const chain = resetCommentChain(key);
     const response = await requestCommentPage(threadId, sortType, { pageNo: 1, serverCursor: "", offset: 0 });
     chain.fromFirst = true;
-    rememberCommentPage(chain, 0, 1, response);
+    rememberCommentPage(chain, 0, response);
     return response.result;
   }
   const chain = commentChain(key);
@@ -2343,14 +2351,14 @@ async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "
   const response = await requestCommentPage(threadId, sortType, {
     pageNo: entry.pageNo, serverCursor: entry.cursor, offset: targetOffset, totalHint: chain.total,
   });
-  rememberCommentPage(chain, targetOffset, entry.pageNo, response);
+  rememberCommentPage(chain, targetOffset, response);
   return response.result;
 }
 
 async function resourceCommentReplies(threadId, { commentId, cursor = "" } = {}) {
   const parentId = id(commentId);
   const timeVal = /^\d+$/.test(String(cursor || "")) ? Number(cursor) : -1;
-  const j = await api("/api/v1/comment/floor", {
+  const j = await api("/api/resource/comment/floor/get", {
     parentCommentId: parentId,
     threadId,
     time: timeVal,
@@ -2358,10 +2366,11 @@ async function resourceCommentReplies(threadId, { commentId, cursor = "" } = {})
   });
   const data = j.data || {};
   const list = Array.isArray(data.comments) ? data.comments : [];
+  const comments = model.threadComments(list, threadId, parentId);
   return {
-    comments: list.map(model.comment),
-    total: Number(data.totalCount) || list.length,
-    more: Boolean(data.hasMore) && list.length > 0,
+    comments,
+    total: Number(data.totalCount) || comments.length,
+    more: Boolean(data.hasMore) && comments.length > 0,
     cursor: data.time !== undefined && data.time !== null ? String(data.time) : "",
   };
 }

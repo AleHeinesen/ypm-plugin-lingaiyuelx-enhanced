@@ -157,11 +157,26 @@ function commentImages(x = {}) {
   return out;
 }
 
+// Ranked lists can include promoted comments from a different resource.
+// Older responses, floor replies and quotes may omit their thread entirely.
+function inThread(row, threadId) {
+  const actual = sid(row?.threadId).trim();
+  return row && (!actual || !threadId || actual === threadId);
+}
+
+export function threadComments(rows, threadId, parentId = "") {
+  return rows.filter(row => {
+    if (!inThread(row, threadId)) return false;
+    const parent = sid(row.parentCommentId);
+    return !parentId || !parent || parent === "0" || parent === parentId;
+  }).map(row => comment(row, threadId));
+}
+
 /**
  * 评论：宿主的评论页按 MyGo Music 的 Comment 结构取数据。
  * beReplied 只会带回复链里的第一条（原评论），和宿主展示的「回复了…」一致。
  */
-export function comment(x = {}) {
+export function comment(x = {}, threadId = "") {
   const user = x.user || {};
   const replied = Array.isArray(x.beReplied) ? x.beReplied[0] : null;
   const floor = x.showFloorComment && typeof x.showFloorComment === "object" ? x.showFloorComment : null;
@@ -177,7 +192,7 @@ export function comment(x = {}) {
     location: String(x.ipLocation?.location || "").trim(),
   };
   if (images.length) result.images = images;
-  if (replied) {
+  if (inThread(replied, threadId)) {
     const repliedImages = commentImages(replied);
     result.replyTo = {
       id: sid(replied.beRepliedCommentId),
@@ -187,7 +202,7 @@ export function comment(x = {}) {
     if (repliedImages.length) result.replyTo.images = repliedImages;
   }
   if (Array.isArray(floor?.comments) && floor.comments.length) {
-    result.replies = floor.comments.map(comment);
+    result.replies = threadComments(floor.comments, threadId, result.id);
     if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;
